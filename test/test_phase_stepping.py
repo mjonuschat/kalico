@@ -440,14 +440,19 @@ def test_lost_steps_are_noticed_on_leaving(caplog):
 
 
 @pytest.mark.parametrize(
-    "event,at_once", [("motor off", False), ("restart", True)]
+    "event,at_once", [("motor off", False), ("homing", True), ("restart", True)]
 )
 def test_when_the_motor_leaves(event, at_once):
     rig = entered()
     # Lost steps do not keep it from leaving
     rig.driver.mscnt = 300
+    rails = SimpleNamespace(
+        get_steppers=lambda: [rig.ps.stepper], get_endstops=lambda: []
+    )
     if event == "motor off":
         rig.switch_motor(False)
+    elif event == "homing":
+        rig.fire("homing:home_rails_begin", None, [rails])
     else:
         # What waits for the end of the command would never run
         rig.fire("gcode:request_restart", 1.0)
@@ -483,6 +488,71 @@ def test_motor_on_enters_after_the_command():
     rig.switch_motor(False)
     rig.finish_command()
     assert rig.ps.mode == "step_dir"
+
+
+def test_a_force_move_leaves_once_and_enters_after_the_command():
+    rig = entered()
+    for _ in range(20):  # STEPPER_BUZZ
+        rig.fire("force_move:manual_move_begin", rig.ps.stepper)
+        assert rig.ps.mode == "step_dir"
+    assert len(rig.sent("phase_stepper_stop")) == 1
+    rig.finish_command()
+    assert rig.ps.mode == "phase"
+
+
+@pytest.mark.parametrize("ends", [True, False])
+def test_probing_with_the_motor_leaves_and_enters(ends):
+    rig = Rig()
+    seen = []
+    # Handlers of other modules find it out of phase mode, before and after
+    for event in ("homing:homing_move_begin", "homing:homing_move_end"):
+        handlers = rig.printer.event_handlers.setdefault(event, [])
+        at = 1 if event.endswith("begin") else 0
+        handlers.insert(at, lambda hmove: seen.append(rig.ps.mode))
+    rig.ps.enter()
+    endstop = SimpleNamespace(get_steppers=lambda: [rig.ps.stepper])
+    hmove = SimpleNamespace(get_mcu_endstops=lambda: [endstop])
+    rig.fire("homing:homing_move_begin", hmove)
+    if ends:
+        rig.fire("homing:homing_move_end", hmove)
+    else:
+        # A move that failed has no end
+        rig.finish_command()
+    assert rig.ps.mode == "phase" and set(seen) == {"step_dir"}
+
+
+def test_homing_motor_off_and_homing_in_one_macro():
+    rig = Rig()
+    rails = SimpleNamespace(
+        get_steppers=lambda: [rig.ps.stepper], get_endstops=lambda: []
+    )
+    for _ in range(2):
+        rig.switch_motor(False)
+        rig.fire("homing:home_rails_begin", None, [rails])
+        rig.switch_motor(True)
+        rig.fire("homing:home_rails_end", None, [rails])
+        assert rig.ps.mode == "phase"
+    rig.finish_command()
+    assert rig.ps.mode == "phase"
+
+
+@pytest.mark.parametrize("homed", [True, False])
+def test_a_failed_entry_after_homing(homed):
+    rig = entered()
+    rails = [
+        SimpleNamespace(
+            get_steppers=lambda: [rig.ps.stepper], get_endstops=lambda: []
+        )
+    ]
+    state = SimpleNamespace(homing_successful=homed)
+    rig.fire("homing:home_rails_begin", state, rails)
+    rig.driver.failures = 99
+    # does not hide why homing failed
+    outcome = pytest.raises(CommandError, match="GCONF")
+    with outcome if homed else nullcontext():
+        rig.fire("homing:home_rails_end", state, rails)
+    rig.finish_command()
+    assert not rig.printer.shutdowns
 
 
 @pytest.mark.parametrize("motor_on", [True, False])

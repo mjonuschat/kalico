@@ -84,6 +84,7 @@ class ForceMove:
         stepper_enable.set_motors_enable([stepper_name], False)
 
     def manual_move(self, stepper, dist, speed, accel=0.0):
+        self.printer.send_event("force_move:manual_move_begin", stepper)
         toolhead = self.printer.lookup_object("toolhead")
         toolhead.flush_step_generation()
         prev_sk = stepper.set_stepper_kinematics(self.stepper_kinematics)

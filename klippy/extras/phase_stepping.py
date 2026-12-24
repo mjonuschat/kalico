@@ -75,6 +75,9 @@ class PhaseStepper:
         self.motion_queuing = motion_queuing
         self.tmc = tmc
         self.mode = "step_dir"
+        # The operation the stepper is out of phase mode for: None,
+        # "home_rails", "homing_move" or "force_move"
+        self.hold = None
         self.enter_requested = False
         self.is_shutdown = False
         self.reactor = printer.get_reactor()
@@ -164,6 +167,17 @@ class PhaseStepper:
         stepper_enable = printer.lookup_object("stepper_enable")
         self.enable_line = stepper_enable.lookup_enable(self.stepper_name)
         self.enable_line.register_state_callback(self._handle_stepper_enable)
+        self._register_homing_leave_first()
+        # After the handlers registered while the config was read
+        printer.register_event_handler(
+            "homing:homing_move_end", self._handle_homing_move_end
+        )
+        printer.register_event_handler(
+            "homing:home_rails_end", self._handle_home_rails_end
+        )
+        printer.register_event_handler(
+            "force_move:manual_move_begin", self._handle_manual_move_begin
+        )
 
     def _mcu_peers(self):
         return [
@@ -171,6 +185,80 @@ class PhaseStepper:
             for name, peer in self.printer.lookup_objects("phase_stepping")
             if peer.mcu is self.mcu
         ]
+
+    def _register_homing_leave_first(self):
+        # The stepper must be out of phase mode before any other handler
+        # changes driver, heater or probe state. The printer has no API to
+        # order handlers. G28 sends home_rails_begin before it sets the
+        # position and the homing current; probing sends only
+        # homing_move_begin.
+        for event, handler in (
+            ("homing:home_rails_begin", self._handle_home_rails_begin),
+            ("homing:homing_move_begin", self._handle_homing_move_begin),
+        ):
+            handlers = self.printer.event_handlers.setdefault(event, [])
+            if handler not in handlers:
+                handlers.insert(0, handler)
+
+    def _involved_in(self, steppers):
+        return any(s.get_name() == self.stepper_name for s in steppers)
+
+    def _handle_home_rails_begin(self, homing_state, rails):
+        # On CoreXY an endstop also carries the other axis's motor
+        steppers = [s for rail in rails for s in rail.get_steppers()]
+        steppers += [
+            s
+            for rail in rails
+            for es, name in rail.get_endstops()
+            for s in es.get_steppers()
+        ]
+        if self._involved_in(steppers):
+            self._hold_and_leave("home_rails")
+
+    def _handle_homing_move_begin(self, hmove):
+        if self.hold == "home_rails":
+            return
+        steppers = [
+            stepper
+            for mcu_endstop in hmove.get_mcu_endstops()
+            for stepper in mcu_endstop.get_steppers()
+        ]
+        if self._involved_in(steppers):
+            self._hold_and_leave("homing_move")
+
+    def _release_hold_and_enter(self):
+        self.hold = None
+        try:
+            self._auto_enter()
+        except Exception:
+            # The request made by the leave would try again after the
+            # command and shut the printer down
+            self.enter_requested = False
+            raise
+
+    def _handle_homing_move_end(self, hmove):
+        if self.hold == "homing_move":
+            self._release_hold_and_enter()
+
+    def _handle_home_rails_end(self, homing_state, rails):
+        if self.hold != "home_rails":
+            return
+        try:
+            self._release_hold_and_enter()
+        except Exception:
+            if homing_state.homing_successful:
+                raise
+            logging.exception(
+                "phase_stepping %s: error entering phase mode after"
+                " failed homing",
+                self.stepper_name,
+            )
+
+    def _handle_manual_move_begin(self, stepper):
+        # The enter runs after the G-code command; STEPPER_BUZZ moves
+        # many times in one command
+        if stepper is self.stepper and self.hold is None:
+            self._hold_and_leave("force_move")
 
     def _set_tmc_field(self, field_name, value):
         fields = self.tmc.fields
@@ -280,7 +368,11 @@ class PhaseStepper:
             raise error
 
     def _wanted(self):
-        return not self.is_shutdown and self.enable_line.is_motor_enabled()
+        return (
+            not self.is_shutdown
+            and self.hold is None
+            and self.enable_line.is_motor_enabled()
+        )
 
     def _auto_enter(self):
         if self._wanted():
@@ -310,9 +402,15 @@ class PhaseStepper:
         def enter():
             # Stays set: a leave can come between two requests
             if self.enter_requested:
+                self.hold = None
                 self._auto_enter()
 
         self._after_command("entering", enter)
+
+    def _hold_and_leave(self, hold):
+        self.hold = hold
+        self._request_enter()
+        self.leave()
 
     def _check_position(self):
         if self.mcu.is_fileoutput():
