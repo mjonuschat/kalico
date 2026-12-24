@@ -7,16 +7,38 @@
 # Speeds are in electrical cycles per second and sizes in um, so nothing here
 # depends on the motor or the belt. The harmonic h of a motor shakes at h
 # times the speed.
+#
+# A shift of size * sin(h * phase + angle) is the complex number
+# c = -j * size * exp(j * angle): the shift is the real part of
+# c * exp(j * h * phase). The head then moves by the real part of
+# (a + g * c) * exp(j * h * phase), with a its vibration without the shift
+# and g the printer's answer.
+import cmath
 import math
 from collections import namedtuple
 
 import numpy as np
 
-from .phase_math import PHASE_UNITS
+from .phase_math import MAX_CORRECTION, PHASE_UNITS, Term
 
 HARMONICS = (1, 2, 4)
+PROBE = 0.02
+# A probe and its opposite
+PROBES = (-1j * PROBE, 1j * PROBE)
 # Part of the accelerometer's sample rate up to which it is trusted
 USABLE_BAND = 3.0 / 8.0
+# Two motors count as felt the same way below this ratio of singular values
+SAME_ANSWER = 0.1
+# A change of the acceleration by less than this part of the harmonic's
+# largest is not clearly worse. Compared as acceleration, because that is
+# what is heard: a small motion at a high frequency counts.
+CLEARLY = 0.05
+# In the check at the end a correction that helps in total is given up only for
+# harm of more than this part: the whole benefit would be lost
+SERIOUSLY = 0.25
+# A fade that leaves more by less than this part of the vibration is free
+FREE = 0.01
+
 # Windows along a sweep: until the speed has changed by this part, but at
 # least some cycles and at most this many seconds
 SPEED_CHANGE = 0.1
@@ -38,6 +60,15 @@ TURN = 2.0 * math.pi / PHASE_UNITS
 # times in seconds, accel in mm/s^2 (n x 3), for each motor its phase in
 # phase units at every sample
 Recording = namedtuple("Recording", "times accel phases")
+# vibration and answers are complex, one value for each accelerometer axis;
+# doubt is by how much the runs contradict each other
+Point = namedtuple("Point", "speed vibration answers doubt")
+# values: the correction c of each motor
+Solution = namedtuple("Solution", "values fade")
+
+
+def to_term(h, c, fade=None):
+    return Term(h, abs(c), cmath.phase(1j * c) if c else 0.0, fade)
 
 
 def size(z):
@@ -195,3 +226,214 @@ def pick_speeds(surveys, low, high):
         ]
         result.append(speed)
     return result
+
+
+######################################################################
+# The correction
+######################################################################
+
+
+def identify(plain, probes):
+    """{harmonic: Point} at one speed. probes: for each motor the recordings
+    with PROBES on that motor alone."""
+    base = sizes(plain)
+    probed = [[sizes(r) for r in runs] for runs in probes]
+    turns = senses(plain)
+    cycles = abs(plain.phases[0][-1] - plain.phases[0][0]) / PHASE_UNITS
+    speed = float(cycles / (plain.times[-1] - plain.times[0]))
+    points = {}
+    for h, vibration in base.items():
+        # Opposite probes cancel in the mean
+        mean = np.mean([run[h] for runs in probed for run in runs], axis=0)
+        answers = []
+        for (plus, minus), sense in zip(probed, turns):
+            # A motor that turns the other way answers to the conjugate
+            c = PROBES[0] if sense > 0 else np.conj(PROBES[0])
+            answers.append((plus[h] - minus[h]) / (2.0 * c))
+        count = 2 * len(probed)
+        points[h] = Point(
+            speed,
+            (vibration + count * mean) / (1 + count),
+            answers,
+            size(mean - vibration),
+        )
+    return points
+
+
+def _is_trusted(point):
+    """Whether the vibration and the answer stand out."""
+    answer = max(map(size, point.answers)) * PROBE
+    return min(size(point.vibration), answer) > 2.0 * point.doubt
+
+
+def gain(fade, speed):
+    if fade is None:
+        return 1.0
+    return min(1.0, max(0.0, (fade[1] - speed) / (fade[1] - fade[0])))
+
+
+def _limited(c):
+    return c if abs(c) <= MAX_CORRECTION else c / abs(c) * MAX_CORRECTION
+
+
+def _least_squares(points, targets, turns, fade):
+    """The shift of each motor that takes the targets away. A point counts by
+    the square root of its vibration: between the fewest um and every speed
+    equal."""
+    rows, wanted = [], []
+    for p, target in zip(points, targets):
+        weight = size(p.vibration) ** -0.5
+        rows.append(np.column_stack(p.answers) * weight * gain(fade, p.speed))
+        wanted.append(-target * weight)
+    # What the speeds cannot tell apart is shared by the motors
+    values = np.linalg.lstsq(
+        np.vstack(rows), np.concatenate(wanted), rcond=SAME_ANSWER
+    )[0]
+    return [complex(v if s > 0 else np.conj(v)) for v, s in zip(values, turns)]
+
+
+def solve(points, turns, fade=None):
+    """The correction of each motor. turns: as from senses()."""
+    targets = [p.vibration for p in points]
+    return [_limited(c) for c in _least_squares(points, targets, turns, fade)]
+
+
+def _remaining(point, solution, turns):
+    part = gain(solution.fade, point.speed)
+    left = point.vibration
+    for g, c, sense in zip(point.answers, solution.values, turns):
+        left = left + part * g * (c if sense > 0 else np.conj(c))
+    return size(left)
+
+
+def _force(h, speed, um):
+    """The acceleration that belongs to a motion, for comparisons."""
+    return um * (h * speed) ** 2
+
+
+def _harms(h, points, solution, turns):
+    largest = max(_force(h, p.speed, size(p.vibration)) for p in points)
+    return any(
+        _force(
+            h,
+            p.speed,
+            _remaining(p, solution, turns) - size(p.vibration) - 2.0 * p.doubt,
+        )
+        > CLEARLY * largest
+        for p in points
+        if gain(solution.fade, p.speed) > 0.0
+    )
+
+
+def _cost(points, solution, turns):
+    return sum(
+        _remaining(p, solution, turns) ** 2 / size(p.vibration) for p in points
+    )
+
+
+def _best_fade(h, points, turns):
+    """The solution with a fade that leaves least and harms nowhere."""
+    speeds = sorted(p.speed for p in points)
+    if len(speeds) < 2:
+        return None
+    steps = np.geomspace(speeds[0], speeds[-1], 24)
+    best = None
+    for i, start in enumerate(steps):
+        for end in steps[i + 2 :]:
+            fade = (float(start), float(end))
+            reached = [p for p in points if gain(fade, p.speed) > 0.0]
+            if len(reached) < 2:
+                continue
+            solution = Solution(solve(reached, turns, fade), fade)
+            if _harms(h, points, solution, turns):
+                continue
+            cost = _cost(points, solution, turns)
+            if best is None or cost < best[0]:
+                best = (cost, solution)
+    return best
+
+
+def fit(points, turns):
+    """{harmonic: Solution} for one direction, without the harmonics that a
+    correction does not help. points: {harmonic: [Point]}.
+
+    One harmonic can fade out. If a correction would do harm at some speed
+    without a fade, the harmonic that gains most among those gets it.
+    Otherwise the one that gains most, or loses least if a fade is free: where
+    a harmonic does not shake there is nothing to correct, and a speed that
+    was not measured cannot get worse."""
+    solutions, needed, offered = {}, [], []
+    for h, measured in points.items():
+        trusted = [p for p in measured if _is_trusted(p)]
+        if not trusted:
+            continue
+        constant = Solution(solve(trusted, turns), None)
+        cost = _cost(trusted, constant, turns)
+        before = sum(size(p.vibration) for p in trusted)
+        faded = _best_fade(h, trusted, turns)
+        if not _harms(h, trusted, constant, turns):
+            solutions[h] = constant
+            if faded is not None and faded[0] - cost < FREE * before:
+                offered.append((cost - faded[0], h, faded[1]))
+        elif faded is not None:
+            needed.append((before - faded[0], h, faded[1]))
+    if needed or offered:
+        _, h, solution = max(needed or offered, key=lambda f: f[0])
+        solutions[h] = solution
+    return dict(sorted(solutions.items()))
+
+
+def refine(points, rest, solutions, turns):
+    """Correct what is left. rest: for each speed the sizes() measured with
+    the solutions applied, in the order of the points."""
+    refined = {}
+    for h, solution in solutions.items():
+        used = [
+            (p, r[h])
+            for p, r in zip(points[h], rest)
+            if h in r and _is_trusted(p) and gain(solution.fade, p.speed) > 0.0
+        ]
+        if not used:
+            refined[h] = solution
+            continue
+        change = _least_squares(*zip(*used), turns, solution.fade)
+        values = [_limited(c + d) for c, d in zip(solution.values, change)]
+        refined[h] = Solution(values, solution.fade)
+    return refined
+
+
+def total(surveys):
+    """The vibration of all harmonics together, over all speeds in um."""
+    parts = []
+    for curves in surveys:
+        parts.append(
+            sum(
+                np.mean(_at(curve, _grid([curve])) ** 2)
+                for curve in curves.values()
+            )
+        )
+    return float(np.sqrt(np.mean(parts)))
+
+
+def helps(h, before, again, after, fade=None):
+    """Whether a harmonic is clearly smaller in total over the speeds at which
+    its correction acts, and seriously larger at none of them. before, again:
+    curves of two sweeps without a correction, after: of one with it."""
+    grid = _grid([before, again, after])
+    if fade is not None:
+        grid = grid[grid < fade[1]]
+        if not len(grid):
+            return False
+    one, two, now = (_at(c, grid) for c in (before, again, after))
+    force = _force(h, grid, 1.0)
+    old = (one + two) / 2.0
+    differ = np.abs(one - two)
+    if (
+        now * force
+        > (old + 2.0 * differ) * force + SERIOUSLY * max(old * force)
+    ).any():
+        return False
+    spread = np.sqrt(np.mean(differ**2))
+    return bool(
+        np.sqrt(np.mean(now**2)) < np.sqrt(np.mean(old**2)) - 2.0 * spread
+    )
