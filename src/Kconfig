@@ -290,7 +290,7 @@ config WANT_INDX_HEATER
     select HAVE_SOFTWARE_DIVIDE_REQUIRED
 config WANT_PHASE_STEPPING
     bool "Support TMC phase stepping"
-    depends on MACH_STM32H7 && WANT_GPIO_SPI
+    depends on (MACH_STM32H7 || MACH_STM32F4x5 || MACH_STM32F446) && WANT_GPIO_SPI
     default n
 
 comment "LCD chips"

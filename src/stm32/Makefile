@@ -98,6 +98,7 @@ src-$(CONFIG_USBCANBUS) += stm32/chipid.c generic/usb_canbus.c
 src-$(CONFIG_WANT_HARD_PWM) += stm32/hard_pwm.c
 src-$(CONFIG_WANT_PHASE_STEPPING) += stm32/phase_bus.c
 phase-src-$(CONFIG_MACH_STM32H7) := stm32/stm32h7_phase.c
+phase-src-$(CONFIG_MACH_STM32F4) := stm32/stm32f4_phase.c
 src-$(CONFIG_WANT_PHASE_STEPPING) += $(phase-src-y)
 
 sdio-src-y := stm32/sdio.c
