@@ -40,6 +40,7 @@ SOURCE_FILES = [
     "kin_extruder.c",
     "kin_shaper.c",
     "kin_idex.c",
+    "phase_export.c",
 ]
 DEST_LIB = "c_helper.so"
 OTHER_FILES = [
@@ -52,6 +53,7 @@ OTHER_FILES = [
     "trapq.h",
     "pollreactor.h",
     "msgblock.h",
+    "phase_export.h",
 ]
 
 defs_stepcompress = """
@@ -254,6 +256,23 @@ defs_std = """
     void free(void*);
 """
 
+defs_phase_export = """
+    struct phase_export_seg {
+        double print_time, duration;
+        double p0, c1, c2;
+    };
+
+    struct phase_export_params {
+        double max_duration, min_duration;
+        double tolerance;
+        double check_interval;
+    };
+
+    int phase_export_motion(struct stepper_kinematics *sk, double start_time
+        , double end_time, const struct phase_export_params *params
+        , struct phase_export_seg *out, int max, double *next_time);
+"""
+
 defs_all = [
     defs_pyhelper,
     defs_serialqueue,
@@ -274,6 +293,7 @@ defs_all = [
     defs_kin_extruder,
     defs_kin_shaper,
     defs_kin_idex,
+    defs_phase_export,
 ]
 
 
