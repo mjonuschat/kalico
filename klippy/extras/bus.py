@@ -91,6 +91,9 @@ class MCU_SPI:
     def get_mcu(self):
         return self.mcu
 
+    def is_software(self):
+        return self.config_fmt_ticks is not None
+
     def get_command_queue(self):
         return self.cmd_queue
 
