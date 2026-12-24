@@ -5132,6 +5132,27 @@ sense_resistor:
 #   See the TMC_Drivers.md document for details.
 ```
 
+### [phase_stepping]
+
+Drive the coil currents of a TMC5160 or TMC2240 stepper directly from the
+micro-controller, for smoother and quieter motion. Define one section per
+stepper (for example, "[phase_stepping stepper_x]"). See
+[phase stepping](Phase_Stepping.md) for setup and calibration.
+
+```
+[phase_stepping stepper_x]
+#tick_rate: 40000
+#   Coil current updates per second. It must be the same for all phase
+#   steppers of a micro-controller. The default is 40000.
+#swap_coils: True
+#   Set this to False if the motor jumps when it is enabled or turns the
+#   wrong way. The default is True.
+#correction_rising:
+#correction_falling:
+#   The correction found by PHASE_STEPPING_CALIBRATE. The default is no
+#   correction.
+```
+
 ### [tmc5262]
 
 Configure a TMC5262 stepper motor driver via SPI. Define a section with a

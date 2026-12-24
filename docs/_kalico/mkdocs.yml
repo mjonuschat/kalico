@@ -132,6 +132,7 @@ nav:
       - Skew_Correction.md
     - Tuning:
       - Measuring_Resonances.md
+      - Phase_Stepping.md
       - Resonance_Compensation.md
       - Pressure_Advance.md
   - Slicers:

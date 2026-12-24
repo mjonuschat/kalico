@@ -483,6 +483,14 @@ The following information is available in the
 - `is_paused`: Returns true if a PAUSE command has been executed
   without a corresponding RESUME.
 
+## phase_stepping
+
+The following information is available in
+[phase_stepping stepper_name](Config_Reference.md#phase_stepping)
+objects:
+- `mode`: "phase", or "step_dir" while the stepper uses normal stepping.
+- `correction`: "on", "off", or "none" if there is no correction.
+
 ## print_stats
 
 The following information is available in the `print_stats` object

@@ -41,6 +41,8 @@ communication with the Kalico developers.
   reduce ringing in prints.
   - [Measuring resonances](Measuring_Resonances.md): Information on
     using adxl345 accelerometer hardware to measure resonance.
+- [Phase stepping](Phase_Stepping.md): Smoother and quieter X/Y
+  motors.
 - [Pressure advance](Pressure_Advance.md): Calibrate extruder
   pressure.
 - [G-Codes](G-Codes.md): Information on commands supported by Kalico.

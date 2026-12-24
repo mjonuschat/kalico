@@ -1529,6 +1529,22 @@ Palette 2 once the loading has been completed. This command is the
 same as pressing **Smart Load** directly on the Palette 2 screen after
 the filament load is complete.
 
+### [phase_stepping]
+
+The following commands are available when a
+[phase_stepping config section](Config_Reference.md#phase_stepping) is
+enabled.
+
+#### PHASE_STEPPING_CALIBRATE
+`PHASE_STEPPING_CALIBRATE`: Measure and correct the errors of all
+phase-stepped X/Y motors. Use `SAVE_CONFIG` to keep the result. See
+[phase stepping](Phase_Stepping.md#calibration).
+
+#### SET_PHASE_STEPPING
+`SET_PHASE_STEPPING [STEPPER=<config_name>] CORRECTION=<0|1>`: Switch the
+correction off or on until the next restart. Without `STEPPER` it applies
+to all phase steppers. The printer stops for a moment.
+
 ### [pid_calibrate]
 
 The pid_calibrate module is automatically loaded if a heater is defined
