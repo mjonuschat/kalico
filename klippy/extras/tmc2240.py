@@ -378,7 +378,7 @@ class TMC2240CurrentHelper(tmc.BaseTMCCurrentHelper):
         )
         val = self.fields.set_field("globalscaler", gscaler)
         self.mcu_tmc.set_register("GLOBALSCALER", val, print_time)
-        self.fields.set_field("ihold", ihold)
+        self.fields.set_field("ihold", self._hold_bits(ihold, irun))
         val = self.fields.set_field("irun", irun)
         self.mcu_tmc.set_register("IHOLD_IRUN", val, print_time)
 
@@ -410,6 +410,7 @@ class TMC2240:
         tmc.TMCVirtualPinHelper(config, self.mcu_tmc)
         # Register commands
         current_helper = TMC2240CurrentHelper(config, self.mcu_tmc)
+        self.current_helper = current_helper
         cmdhelper = tmc.TMCCommandHelper(
             config, self.mcu_tmc, current_helper, _adc_to_celsius
         )

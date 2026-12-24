@@ -1073,6 +1073,25 @@ class BaseTMCCurrentHelper:
 
         self.max_current = max_current
 
+        # While direct_mode is set the driver scales the coil currents by
+        # IHOLD, so IHOLD is written equal to IRUN
+        self.direct_mode = False
+
+    def _hold_bits(self, ihold, irun):
+        return irun if self.direct_mode else ihold
+
+    def set_direct_mode(self, enabled, print_time=None):
+        self.direct_mode = enabled
+        self.apply_current(print_time)
+
+    def clear_direct_mode_cached(self):
+        # Without bus traffic: only the cached IHOLD field follows
+        self.direct_mode = False
+        _, _, ihold = self._calc_current(
+            self.actual_current, self.req_hold_current
+        )
+        self.fields.set_field("ihold", ihold)
+
     def needs_home_current_change(self):
         needs = self.actual_current != self.req_home_current
         logging.info(f"tmc {self.name}: needs_home_current_change {needs}")
