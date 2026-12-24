@@ -1,4 +1,4 @@
-# Phase stepping: corrections and their wire format
+# Phase stepping: corrections and the wire format of segments
 #
 # Copyright (C) 2026  Kalico contributors
 #
@@ -8,6 +8,7 @@ from collections import namedtuple
 
 PHASE_UNITS = 1024
 Q8 = 256
+MAX_SEGMENT_TICKS = (1 << 26) - 1
 # Speeds are in Q8 phase units per 2^SPEED_SHIFT mcu clock ticks
 SPEED_SHIFT = 20
 
@@ -50,6 +51,30 @@ def format_terms(terms):
             + ["%.1f" % (v,) for v in t.fade or ()]
         )
         for t in terms
+    )
+
+
+def encode_segment(clock, duration, p0, c1, c2):
+    """Phase units in, wire fields out:
+    (clock & 0xFFFFFFFF, duration, inv, shift, p0_q8 & 0xFFFFFFFF, c1_q8, c2_q8)
+    """
+    if not 1 <= duration <= MAX_SEGMENT_TICKS:
+        raise ValueError("segment duration out of range")
+    shift = (duration - 1).bit_length()
+    inv = (1 << (31 + shift)) // duration
+    c1_q8 = int(round(c1 * Q8))
+    c2_q8 = int(round(c2 * Q8))
+    for c in (c1_q8, c2_q8):
+        if not -(1 << 31) <= c < (1 << 31):
+            raise ValueError("segment coefficient out of range")
+    return (
+        clock & 0xFFFFFFFF,
+        duration,
+        inv,
+        shift,
+        int(round(p0 * Q8)) & 0xFFFFFFFF,
+        c1_q8,
+        c2_q8,
     )
 
 

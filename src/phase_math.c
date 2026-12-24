@@ -4,7 +4,7 @@
 //
 // This file may be distributed under the terms of the GNU GPLv3 license.
 
-#include "phase_math.h" // phase_currents
+#include "phase_math.h" // phase_track_tick
 
 // round(32767 * sin(2*pi*i/1024)) for a quarter of the cycle
 static const int16_t sin_table[PHASE_UNITS / 4 + 1] = {
@@ -44,6 +44,13 @@ sine(uint32_t phase)
     return phase & half ? -v : v;
 }
 
+int
+phase_segment_ends_at_rest(const struct phase_segment *s)
+{
+    int32_t v = s->c1 + 2 * s->c2;
+    return v <= PHASE_STOP_VELOCITY && v >= -PHASE_STOP_VELOCITY;
+}
+
 // The shift of a fade at a position, in Q8 phase units
 int32_t
 phase_fade_shift(const struct phase_fade *f, uint32_t pos_q8, uint64_t speed)
@@ -56,6 +63,16 @@ phase_fade_shift(const struct phase_fade *f, uint32_t pos_q8, uint64_t speed)
     uint32_t ph = (pos_q8 >> PHASE_FRAC_BITS) & (PHASE_UNITS - 1);
     uint32_t idx = (f->harmonic * ph + f->phase) & (PHASE_UNITS - 1);
     return ((int32_t)mag * sine(idx)) >> 15;
+}
+
+// Speed of a segment, from its velocity in Q8 phase units per duration
+static uint64_t
+segment_speed(const struct phase_segment *s, int64_t vel)
+{
+    uint64_t v = vel < 0 ? -vel : vel;
+    if (v > 0x7fffffff)
+        v = 0x7fffffff;
+    return (v * s->inv) >> (31 - PHASE_SPEED_SHIFT + s->shift);
 }
 
 void
@@ -78,4 +95,81 @@ phase_currents(uint32_t pos_q8, const int16_t *corr
         *coil_a = b;
         *coil_b = a;
     }
+}
+
+void
+phase_encode_frame(int16_t coil_a, int16_t coil_b
+                   , uint8_t frame[PHASE_FRAME_BYTES])
+{
+    frame[0] = 0xAD;
+    frame[1] = (coil_b >> 8) & 0x01;
+    frame[2] = coil_b & 0xff;
+    frame[3] = (coil_a >> 8) & 0x01;
+    frame[4] = coil_a & 0xff;
+}
+
+void
+phase_track_init(struct phase_track *tr, uint32_t pos_q8, uint8_t swap_coils)
+{
+    tr->have_seg = 0;
+    tr->dir = 1;
+    tr->hold_pos = pos_q8;
+    tr->swap_coils = swap_coils;
+    tr->cur_a = tr->cur_b = 0;
+    // Real currents are never both 0, so the first tick sends
+    tr->last_a = tr->last_b = 0;
+}
+
+void
+phase_track_load(struct phase_track *tr, const struct phase_segment *s)
+{
+    tr->seg = *s;
+    tr->have_seg = 1;
+}
+
+int
+phase_track_tick(struct phase_track *tr, uint32_t now
+                 , const struct phase_correction corrections[2]
+                 , uint8_t frame[PHASE_FRAME_BYTES])
+{
+    int ret = 0;
+    uint32_t pos = tr->hold_pos;
+    uint64_t speed = 0;
+    if (tr->have_seg && (int32_t)(now - tr->seg.clock) >= 0) {
+        const struct phase_segment *s = &tr->seg;
+        uint32_t t = now - s->clock;
+        int done = t >= s->duration;
+        // t / duration in Q0.31
+        int64_t sc = (done ? (int64_t)1 << 31
+                      : (int64_t)(((uint64_t)t * s->inv) >> s->shift));
+        int64_t lin = (s->c1 * sc) >> 31, quad = (s->c2 * sc) >> 31;
+        pos = s->p0 + (uint32_t)(lin + ((quad * sc) >> 31));
+        int64_t vel = s->c1 + (((int64_t)s->c2 * 2 * sc) >> 31);
+        speed = segment_speed(s, vel);
+        if (vel > PHASE_STOP_VELOCITY)
+            tr->dir = 1;
+        else if (vel < -PHASE_STOP_VELOCITY)
+            tr->dir = -1;
+        if (done) {
+            tr->hold_pos = pos;
+            tr->have_seg = 0;
+            ret |= PT_DONE;
+        }
+    }
+    const struct phase_correction *corr = &corrections[tr->dir < 0];
+    int32_t shift = phase_fade_shift(&corr->fade, pos, speed);
+    phase_currents(pos, corr->table, tr->swap_coils, shift
+                   , &tr->cur_a, &tr->cur_b);
+    if (tr->cur_a != tr->last_a || tr->cur_b != tr->last_b) {
+        phase_encode_frame(tr->cur_a, tr->cur_b, frame);
+        ret |= PT_SEND;
+    }
+    return ret;
+}
+
+void
+phase_track_sent(struct phase_track *tr)
+{
+    tr->last_a = tr->cur_a;
+    tr->last_b = tr->cur_b;
 }
