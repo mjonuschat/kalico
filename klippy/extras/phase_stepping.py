@@ -327,6 +327,14 @@ class PhaseStepper:
         pos_mm = stepper.get_mcu_position() * stepper.get_step_dist()
         return pos_mm * self._units_per_mm() + self.origin
 
+    def phase_at(self, position):
+        """The phase, in phase units, that belongs to a toolhead position."""
+        return self._to_phase(self.stepper.calc_position_from_coord(position))
+
+    def get_cycle_length(self):
+        """Way of the stepper in mm for one electrical cycle."""
+        return PHASE_UNITS / abs(self._units_per_mm())
+
     def _wait_for_rest(self):
         # With a shaper the stepper moves on after the last planned move
         sk = self.stepper.get_stepper_kinematics()
