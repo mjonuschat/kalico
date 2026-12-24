@@ -10,17 +10,29 @@ from klippy.kinematics.cartesian import CartKinematics
 from klippy.kinematics.corexy import CoreXYKinematics
 
 from .phase_math import (
+    MAX_SEGMENT_TICKS,
     PHASE_UNITS,
     Q8,
+    encode_segment,
 )
 
 DRIVER_SECTIONS = ("tmc5160", "tmc2240")
 DEFAULT_TICK_RATE = 40000
+MAX_SEGMENT_TIME = 0.1
+EXPORT_BATCH = 64
+# Largest distance between a piece and the stepper's position, in phase
+# units (1/256 of a full step), checked every EXPORT_CHECK_TIME seconds
+EXPORT_TOLERANCE = 0.25
+EXPORT_CHECK_TIME = 0.0005
 
 CONFIG_CMD = "config_phase_stepper oid=%c spi_oid=%c swap_coils=%c"
 START_CMD = "phase_stepper_start oid=%c pos=%u"
 STOP_CMD = "phase_stepper_stop oid=%c"
 STOP_RESPONSE = "phase_stepper_stopped oid=%c"
+SEGMENT_CMD = (
+    "queue_phase_segment oid=%c clock=%u duration=%u inv=%u shift=%c"
+    " p0=%u c1=%i c2=%i"
+)
 
 
 class PhaseStepper:
@@ -47,7 +59,20 @@ class PhaseStepper:
         self.spi = tmc_spi.spi
         self.mcu = self.spi.get_mcu()
         self.oid = self.mcu.create_oid()
-        self.ffi_lib = chelper.get_ffi()[1]
+        motion_queuing = printer.load_object(config, "motion_queuing")
+        self.syncemitter = motion_queuing.allocate_syncemitter(
+            self.mcu, config.get_name(), alloc_stepcompress=False
+        )
+        ffi_main, ffi_lib = chelper.get_ffi()
+        self.syncemitter_queue_msg = ffi_lib.syncemitter_queue_msg
+        self.ffi_lib = ffi_lib
+        self.phase_export_motion = ffi_lib.phase_export_motion
+        self.export_segs = ffi_main.new(
+            "struct phase_export_seg[]", EXPORT_BATCH
+        )
+        self.export_params = ffi_main.new("struct phase_export_params *")
+        self.export_next_time = ffi_main.new("double *")
+        self.motion_queuing = motion_queuing
         self.tmc = tmc
         self.mode = "step_dir"
         self.enter_requested = False
@@ -55,10 +80,14 @@ class PhaseStepper:
         self.reactor = printer.get_reactor()
         self.stop_cmd = self.stop_query_cmd = None
         self.start_cmd = None
+        self.segment_tag = None
         self.toolhead = self.stepper = self.enable_line = None
         # Phase mode state
         self.origin = 0.0
+        self.export_time = 0.0
+        self.last_end_time = self.last_end_clock = None
         self.mcu.register_config_callback(self._build_config)
+        motion_queuing.register_flush_callback(self._flush)
         printer.register_event_handler("klippy:connect", self._handle_connect)
         printer.register_event_handler("klippy:shutdown", self._handle_shutdown)
         printer.register_event_handler(
@@ -123,6 +152,9 @@ class PhaseStepper:
             STOP_CMD, STOP_RESPONSE, oid=self.oid, cq=cq
         )
         self.start_cmd = self.mcu.lookup_command(START_CMD, cq=cq)
+        self.segment_tag = self.mcu.lookup_command(
+            SEGMENT_CMD
+        ).get_command_tag()
 
     def _handle_connect(self):
         printer = self.printer
@@ -200,6 +232,14 @@ class PhaseStepper:
         except Exception:
             self._undo(self._send_stop)
             raise
+        # The next move starts at the last move time at the earliest and its
+        # shaper lead-in reaches back by up to the kin flush delay, which the
+        # toolhead keeps clear of the step generation time
+        self.export_time = (
+            self.toolhead.get_last_move_time()
+            - self.motion_queuing.get_kin_flush_delay()
+        )
+        self.last_end_time = self.last_end_clock = None
         self.mode = "phase"
 
     def _undo(self, first):
@@ -317,6 +357,82 @@ class PhaseStepper:
         fields.set_field("direct_mode", 0)
         self.tmc.current_helper.clear_direct_mode_cached()
         self.mode = "step_dir"
+
+    def _flush(self, flush_time, step_gen_time):
+        if self.mode != "phase":
+            return
+        stepper = self.stepper
+        sk = stepper.get_stepper_kinematics()
+        offset, units = stepper.get_mcu_position_offset(), self._units_per_mm()
+        mcu_freq = float(self.mcu.seconds_to_clock(1.0))
+        # The running steppers of the mcu take turns at tick_rate frames
+        # per second in total
+        running = sum(peer.mode == "phase" for peer in self._mcu_peers())
+        params = self.export_params
+        params.max_duration = min(
+            MAX_SEGMENT_TIME, MAX_SEGMENT_TICKS / mcu_freq
+        )
+        params.min_duration = running / self.tick_rate
+        params.tolerance = EXPORT_TOLERANCE / abs(units)
+        params.check_interval = EXPORT_CHECK_TIME
+        half_tick = 0.5 / mcu_freq
+        segs = self.export_segs
+        next_time = self.export_next_time
+        start_time = self.export_time
+        while True:
+            count = self.phase_export_motion(
+                sk,
+                start_time,
+                step_gen_time,
+                params,
+                segs,
+                EXPORT_BATCH,
+                next_time,
+            )
+            for i in range(count):
+                self._queue_segment(segs[i], half_tick, offset, units)
+            start_time = next_time[0]
+            if count < EXPORT_BATCH:
+                break
+        self.export_time = start_time
+
+    def _queue_segment(self, seg, half_tick, offset, units):
+        mcu = self.mcu
+        end_time = seg.print_time + seg.duration
+        clock = mcu.print_time_to_clock(seg.print_time)
+        end_clock = mcu.print_time_to_clock(end_time)
+        # Continuity is decided on print times: the print time to clock
+        # conversion of a secondary mcu can change between flushes
+        last_end_clock = self.last_end_clock
+        continues = (
+            last_end_clock is not None
+            and abs(seg.print_time - self.last_end_time) <= half_tick
+        )
+        if continues:
+            clock = last_end_clock
+        duration = end_clock - clock
+        if duration < 1:
+            if continues:
+                # The next segment continues from the end of this one
+                self.last_end_time = end_time
+            return
+        *fields, c1, c2 = encode_segment(
+            clock,
+            duration,
+            (seg.p0 + offset) * units + self.origin,
+            seg.c1 * units,
+            seg.c2 * units,
+        )
+        if not c1 and not c2 and not continues:
+            # A stationary segment after a gap adds nothing: the mcu holds
+            # the last position. Queuing it could put its start in the past
+            # (the trapq fills an idle period with a null move).
+            return
+        data = (self.segment_tag, self.oid, *fields)
+        data += (c1 & 0xFFFFFFFF, c2 & 0xFFFFFFFF)
+        self.syncemitter_queue_msg(self.syncemitter, clock, data, len(data))
+        self.last_end_time = end_time
+        self.last_end_clock = end_clock
 
     def get_status(self, eventtime):
         return {

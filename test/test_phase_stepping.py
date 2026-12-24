@@ -189,6 +189,8 @@ class Rig:
         self.mcu = FakeMCU(has_feature)
         self.log = self.mcu.log
         self.commands = {}
+        # (clock to send by, words)
+        self.segments = []
         self.steppers, self.enable_callbacks = {}, []
         self.motor_on = True
         self.last_move_time = self.flush_delay = 0.0
@@ -249,6 +251,7 @@ class Rig:
                 {"hold_current": hold_current} if hold_current else {}
             )
         ps = ps_mod.load_config_prefix(config(self.printer, section, sections))
+        ps.syncemitter_queue_msg = self._queue_msg
         self.printer.objects[section] = ps
         ps._build_config()
         ps._handle_connect()
@@ -256,6 +259,9 @@ class Rig:
 
     def _register_command(self, cmd, key, value, func, desc=None):
         self.commands[cmd, value] = func
+
+    def _queue_msg(self, emitter, clock, data, count):
+        self.segments.append((clock, data))
 
     def fire(self, event, *args):
         for cb in self.printer.event_handlers.get(event, []):
@@ -272,8 +278,31 @@ class Rig:
         for cb in callbacks:
             cb(0.0)
 
+    def gaps(self):
+        """The ticks between segments that follow each other."""
+        return [
+            following - (clock + words[3])
+            for (clock, words), (following, _) in zip(
+                self.segments, self.segments[1:]
+            )
+        ]
+
     def sent(self, *names):
         return [entry[0] for entry in self.log if entry[0] in names]
+
+    def move(self, start, duration=0.3):
+        """Accelerate from rest and stop again."""
+        t = duration / 3.0
+        ffi_lib.trapq_append(
+            self.ps.stepper.trapq,
+            *(start, t, t, t),
+            *(0.0, 0.0, 0.0),
+            *(1.0, 0.0, 0.0),
+            *(0.0, 100.0, 100.0 / t),
+        )
+
+    def flush(self, until):
+        self.ps._flush(0.0, until)
 
 
 def entered(**options):
@@ -348,6 +377,18 @@ def test_entering_and_leaving_wait_until_the_shaper_is_done():
         change()
         assert rig.log[:3] == [("dwell", 0.05), ("wait_moves",), ("flush",)]
         assert rig.log[3][0] == then
+
+
+def test_the_first_move_starts_early_with_a_shaper():
+    rig = Rig()
+    # A shaper moves the motor up to the flush delay before the move
+    rig.last_move_time, rig.flush_delay = 5.0, 0.1
+    # A move in normal mode is not sent again as segments
+    rig.move(4.0)
+    rig.ps.enter()
+    rig.move(4.95)
+    rig.flush(6.0)
+    assert rig.segments[0][0] == int(4.95 * MCU_FREQ)
 
 
 def test_no_entry_while_the_motor_is_off():
@@ -453,3 +494,83 @@ def test_a_failure_after_the_command_shuts_down(motor_on):
     rig.finish_command()
     (message,) = rig.printer.shutdowns
     assert "GCONF" in message
+
+
+# The clock of a secondary micro-controller
+
+
+def test_segments_stay_joined_when_the_clock_conversion_changes():
+    rig = entered()
+    rig.move(1.0)
+    rig.flush(1.05)
+    rig.mcu.clock_adjust = 1000
+    rig.flush(5.0)
+    assert len(rig.segments) > 3 and not any(rig.gaps())
+
+
+def test_the_words_of_a_segment():
+    # Not inverted, so the coefficients are negative. The clock has more
+    # than 32 bits.
+    rig = entered()
+    rig.last_move_time = 20.0
+    rig.move(20.0)
+    rig.flush(21.0)
+    full_clock, words = rig.segments[0]
+    _, oid, clock, ticks, _, _, start, c1, c2 = words
+    assert full_clock == 20 * MCU_FREQ > 1 << 32
+    assert (oid, clock) == (1, full_clock & 0xFFFFFFFF)
+    # 0.1 s at 1000 mm/s^2 are 5 mm, or 640 steps of 16 units
+    assert (ticks, start, c1) == (MCU_FREQ // 10, 100 * 256, 0)
+    assert c2 == (1 << 32) - 5 * 128 * 16 * 256
+
+
+def export(rig, *batches):
+    """Each flush gets a batch of pieces: (time, duration, p0, c1). Returns
+    the limits it asked for."""
+    batches, limits = iter(batches), []
+
+    def exported(sk, start, end, params, out, max_count, next_time):
+        batch = next(batches)
+        limits.append((params.tolerance, params.min_duration))
+        for piece, values in zip(out, batch):
+            piece.print_time, piece.duration, piece.p0, piece.c1 = values
+            piece.c2 = 0.0
+        next_time[0] = end
+        return len(batch)
+
+    rig.ps.phase_export_motion = exported
+    return limits
+
+
+def test_the_limits_of_the_exported_pieces():
+    rig = entered()
+    rig.add("stepper_y").enter()
+    limits = export(rig, [])
+    rig.flush(1.0)
+    # a quarter of a phase unit, 16 of them for a step; and one frame for
+    # each of the two motors
+    assert limits == [(pytest.approx(STEP / 64), 2 / 40000)]
+
+
+def test_a_piece_shorter_than_a_tick_does_not_break_the_join():
+    rig = entered()
+    tiny = 0.8 / MCU_FREQ
+    export(
+        rig,
+        [(0.9, 0.1, 0.0, 100.0), (1.0, tiny, 100.0, 0.0)],
+        [(1.0 + tiny, 0.1, 100.0, 100.0)],
+    )
+    rig.flush(1.0)
+    rig.mcu.clock_adjust = 1000
+    rig.flush(2.0)
+    assert rig.gaps() == [0]
+
+
+def test_only_the_print_time_joins_segments():
+    # A real gap stays one, however few ticks it has: the conversion to
+    # clocks can move by more
+    rig = entered()
+    gap = 2.0 / MCU_FREQ
+    export(rig, [(0.9, 0.1, 0.0, 100.0), (1.0 + gap, 0.1, 100.0, 100.0)])
+    rig.flush(2.0)
+    assert rig.gaps() == [2]
