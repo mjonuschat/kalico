@@ -5,6 +5,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import configparser
+import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -182,7 +183,7 @@ class FakePrinter:
 
 
 class Rig:
-    """A phase stepper, configured."""
+    """A phase stepper, connected, with its motor on and in normal mode."""
 
     def __init__(self, has_feature=True, kin=CartKinematics, **options):
         self.mcu = FakeMCU(has_feature)
@@ -224,6 +225,7 @@ class Rig:
         )
         self.reactor = self.printer.reactor
         self.ps = self.add("stepper_x", **options)
+        self.driver = self.ps.tmc
 
     def add(
         self,
@@ -249,10 +251,36 @@ class Rig:
         ps = ps_mod.load_config_prefix(config(self.printer, section, sections))
         self.printer.objects[section] = ps
         ps._build_config()
+        ps._handle_connect()
         return ps
 
     def _register_command(self, cmd, key, value, func, desc=None):
         self.commands[cmd, value] = func
+
+    def fire(self, event, *args):
+        for cb in self.printer.event_handlers.get(event, []):
+            cb(*args)
+
+    def switch_motor(self, on):
+        self.motor_on = on
+        for cb in self.enable_callbacks:
+            cb(1.0, on)
+
+    def finish_command(self):
+        """What waits for the end of the G-code command runs."""
+        callbacks, self.reactor.callbacks = self.reactor.callbacks, []
+        for cb in callbacks:
+            cb(0.0)
+
+    def sent(self, *names):
+        return [entry[0] for entry in self.log if entry[0] in names]
+
+
+def entered(**options):
+    rig = Rig(**options)
+    rig.normal = rig.driver.state()
+    rig.ps.enter()
+    return rig
 
 
 # Config
@@ -279,3 +307,149 @@ def test_configs_that_work():
     rig.add("stepper_y", driver="tmc2240", tick_rate=81000)
     with pytest.raises(configparser.Error, match="tick_rate must be the same"):
         rig.add("stepper_z", tick_rate=40000)
+
+
+def test_an_earlier_run_still_in_phase_mode_is_stopped():
+    # Kalico can end without a word. Starting again would shut the mcu down.
+    assert Rig().mcu.restart_cmds == ["phase_stepper_stop oid=1"]
+
+
+# Entering and leaving
+
+
+@pytest.mark.parametrize("inverted", [False, True])
+def test_the_phase_starts_at_the_driver_s_step_counter(inverted):
+    rig = entered(inverted=inverted)
+    ((_, _, position),) = [
+        entry for entry in rig.log if entry[0] == "phase_stepper_start"
+    ]
+    assert position == 100 * 256
+    # MSCNT falls as the position rises, unless the motor is inverted
+    step = rig.ps._to_phase(STEP) - rig.ps._to_phase(0.0)
+    assert step == (16 if inverted else -16)
+
+
+def test_start_and_stop_keep_their_place_between_the_register_writes():
+    ps = Rig().ps
+    for command in (ps.start_cmd, ps.stop_cmd, ps.stop_query_cmd):
+        assert command.cq == "driver queue"
+
+
+def test_entering_and_leaving_wait_until_the_shaper_is_done():
+    rig = Rig()
+    rig.ps.ffi_lib = SimpleNamespace(
+        itersolve_get_gen_steps_post_active=lambda sk: 0.05
+    )
+    for change, then in (
+        (rig.ps.enter, "MSCNT"),
+        (rig.ps.leave, "phase_stepper_stop"),
+    ):
+        rig.log.clear()
+        change()
+        assert rig.log[:3] == [("dwell", 0.05), ("wait_moves",), ("flush",)]
+        assert rig.log[3][0] == then
+
+
+def test_no_entry_while_the_motor_is_off():
+    rig = Rig()
+    rig.motor_on = False
+    rig.log.clear()
+    with pytest.raises(CommandError, match="not enabled"):
+        rig.ps.enter()
+    assert not rig.sent("phase_stepper_start", "GCONF", "IHOLD_IRUN")
+
+
+# One failure: the write may have reached the driver although it failed
+@pytest.mark.parametrize("failures", [1, 99])
+def test_a_failed_entry_is_undone(failures):
+    rig = Rig()
+    before = rig.driver.state()
+    rig.driver.failures = failures
+    with pytest.raises(CommandError, match="GCONF"):
+        rig.ps.enter()
+    assert rig.ps.mode == "step_dir" and rig.driver.state() == before
+    assert rig.sent("phase_stepper_start", "phase_stepper_stop", "GCONF") == [
+        "phase_stepper_start",
+        "phase_stepper_stop",
+        *(["GCONF"] if failures == 1 else []),
+    ]
+    assert rig.log[-1][0] == "IHOLD_IRUN"
+
+
+def test_a_failed_exit_still_restores_the_current():
+    rig = entered()
+    rig.driver.failures = 1
+    with pytest.raises(CommandError, match="GCONF"):
+        rig.ps.leave()
+    assert rig.ps.mode == "step_dir" and rig.driver.state() == rig.normal
+    assert rig.log[-1][0] == "IHOLD_IRUN"
+
+
+def test_lost_steps_are_noticed_on_leaving(caplog):
+    # at 16 microsteps, half a microstep are 8 units
+    for mscnt, lost in ((92, False), (108, False), (91, True), (109, True)):
+        rig = entered()
+        rig.driver.mscnt = mscnt
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            rig.ps.leave()
+        assert len(caplog.records) == lost
+        if lost:
+            assert "MSCNT %d, expected 100" % mscnt in caplog.text
+
+
+@pytest.mark.parametrize(
+    "event,at_once", [("motor off", False), ("restart", True)]
+)
+def test_when_the_motor_leaves(event, at_once):
+    rig = entered()
+    # Lost steps do not keep it from leaving
+    rig.driver.mscnt = 300
+    if event == "motor off":
+        rig.switch_motor(False)
+    else:
+        # What waits for the end of the command would never run
+        rig.fire("gcode:request_restart", 1.0)
+    assert len(rig.sent("phase_stepper_stop")) == at_once
+    rig.finish_command()
+    assert len(rig.sent("phase_stepper_stop")) == 1
+    assert not rig.printer.shutdowns
+
+
+def test_a_shutdown_resets_the_mode_without_messages():
+    rig = entered()
+    # a request that is still waiting does nothing any more
+    rig.switch_motor(True)
+    rig.log.clear()
+    rig.fire("klippy:shutdown")
+    rig.finish_command()
+    assert rig.ps.mode == "step_dir" and rig.driver.state() == rig.normal
+    assert rig.log == [] and not rig.printer.shutdowns
+
+
+# What follows a command
+
+
+def test_motor_on_enters_after_the_command():
+    rig = Rig()
+    rig.switch_motor(True)
+    assert rig.ps.mode == "step_dir"
+    rig.finish_command()
+    assert rig.ps.mode == "phase"
+    # on and off again in one command
+    rig = Rig()
+    rig.switch_motor(True)
+    rig.switch_motor(False)
+    rig.finish_command()
+    assert rig.ps.mode == "step_dir"
+
+
+@pytest.mark.parametrize("motor_on", [True, False])
+def test_a_failure_after_the_command_shuts_down(motor_on):
+    # Nobody else would hear of it
+    rig = Rig() if motor_on else entered()
+    rig.driver.failures = 1
+    rig.switch_motor(motor_on)
+    rig.finish_command()
+    (message,) = rig.printer.shutdowns
+    assert "GCONF" in message

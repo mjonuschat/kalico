@@ -228,6 +228,9 @@ class MCU_stepper:
             return int(mcu_pos + 0.5)
         return int(mcu_pos - 0.5)
 
+    def get_mcu_position_offset(self):
+        return self._mcu_position_offset
+
     def _set_mcu_position(self, mcu_pos):
         mcu_pos_dist = mcu_pos * self._step_dist
         self._mcu_position_offset = mcu_pos_dist - self.get_commanded_position()

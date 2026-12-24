@@ -3,13 +3,24 @@
 # Copyright (C) 2026  Kalico contributors
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import logging
+
+from klippy import chelper
 from klippy.kinematics.cartesian import CartKinematics
 from klippy.kinematics.corexy import CoreXYKinematics
+
+from .phase_math import (
+    PHASE_UNITS,
+    Q8,
+)
 
 DRIVER_SECTIONS = ("tmc5160", "tmc2240")
 DEFAULT_TICK_RATE = 40000
 
 CONFIG_CMD = "config_phase_stepper oid=%c spi_oid=%c swap_coils=%c"
+START_CMD = "phase_stepper_start oid=%c pos=%u"
+STOP_CMD = "phase_stepper_stop oid=%c"
+STOP_RESPONSE = "phase_stepper_stopped oid=%c"
 
 
 class PhaseStepper:
@@ -36,7 +47,23 @@ class PhaseStepper:
         self.spi = tmc_spi.spi
         self.mcu = self.spi.get_mcu()
         self.oid = self.mcu.create_oid()
+        self.ffi_lib = chelper.get_ffi()[1]
+        self.tmc = tmc
+        self.mode = "step_dir"
+        self.enter_requested = False
+        self.is_shutdown = False
+        self.reactor = printer.get_reactor()
+        self.stop_cmd = self.stop_query_cmd = None
+        self.start_cmd = None
+        self.toolhead = self.stepper = self.enable_line = None
+        # Phase mode state
+        self.origin = 0.0
         self.mcu.register_config_callback(self._build_config)
+        printer.register_event_handler("klippy:connect", self._handle_connect)
+        printer.register_event_handler("klippy:shutdown", self._handle_shutdown)
+        printer.register_event_handler(
+            "gcode:request_restart", self._handle_request_restart
+        )
 
     def _load_driver(self, config):
         for name in DRIVER_SECTIONS:
@@ -84,6 +111,27 @@ class PhaseStepper:
             "config_phase_stepper oid=%d spi_oid=%d swap_coils=%d"
             % (self.oid, self.spi.get_oid(), self.swap_coils)
         )
+        # An mcu that is still configured can also still be in phase mode,
+        # when Kalico ended without leaving it
+        self.mcu.add_config_cmd(
+            STOP_CMD.replace("%c", "%d") % (self.oid,), on_restart=True
+        )
+        # Start and stop go out in order with the driver's register writes
+        cq = self.spi.get_command_queue()
+        self.stop_cmd = self.mcu.lookup_command(STOP_CMD, cq=cq)
+        self.stop_query_cmd = self.mcu.lookup_query_command(
+            STOP_CMD, STOP_RESPONSE, oid=self.oid, cq=cq
+        )
+        self.start_cmd = self.mcu.lookup_command(START_CMD, cq=cq)
+
+    def _handle_connect(self):
+        printer = self.printer
+        self.toolhead = printer.lookup_object("toolhead")
+        force_move = printer.lookup_object("force_move")
+        self.stepper = force_move.lookup_stepper(self.stepper_name)
+        stepper_enable = printer.lookup_object("stepper_enable")
+        self.enable_line = stepper_enable.lookup_enable(self.stepper_name)
+        self.enable_line.register_state_callback(self._handle_stepper_enable)
 
     def _mcu_peers(self):
         return [
@@ -92,9 +140,187 @@ class PhaseStepper:
             if peer.mcu is self.mcu
         ]
 
+    def _set_tmc_field(self, field_name, value):
+        fields = self.tmc.fields
+        reg_val = fields.set_field(field_name, value)
+        self.tmc.mcu_tmc.set_register(
+            fields.lookup_register(field_name), reg_val
+        )
+
+    def _read_mscnt(self):
+        fields = self.tmc.fields
+        reg_val = self.tmc.mcu_tmc.get_register("MSCNT")
+        return fields.get_field("mscnt", reg_val)
+
+    def _units_per_mm(self):
+        # MSCNT falls as the position rises on a stepper that is not inverted
+        stepper = self.stepper
+        microsteps = 256 >> self.tmc.fields.get_field("mres")
+        units = 256.0 / (stepper.get_step_dist() * microsteps)
+        return units if stepper.get_dir_inverted()[0] else -units
+
+    def _to_phase(self, pos_mm):
+        offset = self.stepper.get_mcu_position_offset()
+        return (pos_mm + offset) * self._units_per_mm() + self.origin
+
+    def _mcu_phase(self):
+        """The phase, in phase units, after the steps made so far."""
+        stepper = self.stepper
+        pos_mm = stepper.get_mcu_position() * stepper.get_step_dist()
+        return pos_mm * self._units_per_mm() + self.origin
+
+    def _wait_for_rest(self):
+        # With a shaper the stepper moves on after the last planned move
+        sk = self.stepper.get_stepper_kinematics()
+        tail = self.ffi_lib.itersolve_get_gen_steps_post_active(sk)
+        if tail > 0.0:
+            self.toolhead.dwell(tail)
+        # Moves still in the lookahead queue enable the motor only once
+        # their steps are generated
+        self.toolhead.wait_moves()
+        self.toolhead.flush_step_generation()
+
+    def enter(self):
+        if self.mode == "phase":
+            return
+        self._wait_for_rest()
+        if not self.enable_line.is_motor_enabled():
+            raise self.printer.command_error(
+                "Stepper %s is not enabled" % (self.stepper_name,)
+            )
+        stepper = self.stepper
+        self.origin = 0.0
+        self.origin = (self._read_mscnt() - self._mcu_phase()) % PHASE_UNITS
+        try:
+            self.tmc.current_helper.set_direct_mode(True)
+            phase = self._to_phase(stepper.get_commanded_position())
+            pos_q8 = int(round(phase * Q8)) & 0xFFFFFFFF
+            self.start_cmd.send([self.oid, pos_q8])
+            self._set_tmc_field("direct_mode", 1)
+        except Exception:
+            self._undo(self._send_stop)
+            raise
+        self.mode = "phase"
+
+    def _undo(self, first):
+        """Give the driver back to normal stepping, as far as possible: a
+        write can reach it although its reply fails. Returns the first
+        error."""
+        error = None
+        for step in (
+            first,
+            lambda: self._set_tmc_field("direct_mode", 0),
+            lambda: self.tmc.current_helper.set_direct_mode(False),
+        ):
+            try:
+                step()
+            except Exception as e:
+                logging.exception(
+                    "phase_stepping %s: error leaving phase mode",
+                    self.stepper_name,
+                )
+                error = error or e
+        return error
+
+    def _send_stop(self):
+        if self.mcu.is_fileoutput():
+            # No mcu to answer
+            self.stop_cmd.send([self.oid])
+        else:
+            self.stop_query_cmd.send([self.oid])
+
+    def leave(self):
+        if self.mode != "phase":
+            return
+        self._wait_for_rest()
+        self._send_stop()
+        self.mode = "step_dir"
+        error = self._undo(self._check_position)
+        if error is not None:
+            raise error
+
+    def _wanted(self):
+        return not self.is_shutdown and self.enable_line.is_motor_enabled()
+
+    def _auto_enter(self):
+        if self._wanted():
+            self.enter()
+
+    def _after_command(self, action, callback):
+        # Runs once the G-code command that asked has finished and
+        # released the mutex. Nobody else would hear of an error.
+        def run(eventtime):
+            try:
+                with self.printer.lookup_object("gcode").get_mutex():
+                    callback()
+            except Exception as e:
+                message = "Error %s phase mode on stepper %s: %s" % (
+                    action,
+                    self.stepper_name,
+                    e,
+                )
+                logging.exception("phase_stepping: %s", message)
+                self.printer.invoke_shutdown(message)
+
+        self.reactor.register_callback(run)
+
+    def _request_enter(self):
+        self.enter_requested = True
+
+        def enter():
+            # Stays set: a leave can come between two requests
+            if self.enter_requested:
+                self._auto_enter()
+
+        self._after_command("entering", enter)
+
+    def _check_position(self):
+        if self.mcu.is_fileoutput():
+            return
+        mscnt, expected = self._read_mscnt(), self._mcu_phase()
+        diff = (mscnt - expected + PHASE_UNITS / 2) % PHASE_UNITS
+        microstep = self.stepper.get_step_dist() * abs(self._units_per_mm())
+        if abs(diff - PHASE_UNITS / 2) > microstep / 2:
+            logging.warning(
+                "Stepper %s lost its position while phase stepping:"
+                " MSCNT %d, expected %d",
+                self.stepper_name,
+                mscnt,
+                int(round(expected)) % PHASE_UNITS,
+            )
+
+    def _handle_stepper_enable(self, print_time, is_enable):
+        if is_enable:
+            self._request_enter()
+        else:
+            self._after_command("leaving", self.leave)
+
+    def _handle_request_restart(self, print_time):
+        # The mcu keeps its loop running across a host restart, and a
+        # scheduled leave would wait on the G-code mutex RESTART holds
+        try:
+            self.leave()
+        except Exception:
+            logging.exception(
+                "phase_stepping %s: error leaving phase mode on restart",
+                self.stepper_name,
+            )
+
+    def _handle_shutdown(self):
+        # The mcu accepts no bus traffic after a shutdown, so this only
+        # resets host state: the mode and the cached driver fields. A
+        # restart rebuilds the TMC objects from the config.
+        self.is_shutdown = True
+        if self.mode != "phase":
+            return
+        fields = self.tmc.fields
+        fields.set_field("direct_mode", 0)
+        self.tmc.current_helper.clear_direct_mode_cached()
+        self.mode = "step_dir"
+
     def get_status(self, eventtime):
         return {
-            "mode": "step_dir",
+            "mode": self.mode,
         }
 
 
