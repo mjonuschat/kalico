@@ -13,7 +13,12 @@ from .phase_math import (
     MAX_SEGMENT_TICKS,
     PHASE_UNITS,
     Q8,
+    Correction,
+    build_correction_table,
+    encode_fade,
     encode_segment,
+    format_terms,
+    parse_terms,
 )
 
 DRIVER_SECTIONS = ("tmc5160", "tmc2240")
@@ -24,6 +29,7 @@ EXPORT_BATCH = 64
 # units (1/256 of a full step), checked every EXPORT_CHECK_TIME seconds
 EXPORT_TOLERANCE = 0.25
 EXPORT_CHECK_TIME = 0.0005
+CORRECTION_CHUNK = 24
 
 CONFIG_CMD = "config_phase_stepper oid=%c spi_oid=%c swap_coils=%c"
 START_CMD = "phase_stepper_start oid=%c pos=%u"
@@ -32,6 +38,13 @@ STOP_RESPONSE = "phase_stepper_stopped oid=%c"
 SEGMENT_CMD = (
     "queue_phase_segment oid=%c clock=%u duration=%u inv=%u shift=%c"
     " p0=%u c1=%i c2=%i"
+)
+CORRECTION_CMD = (
+    "phase_stepper_set_correction oid=%c dir=%c offset=%hu data=%*s"
+)
+FADE_CMD = (
+    "phase_stepper_set_fade oid=%c dir=%c harmonic=%c mag=%hu phase=%hu"
+    " full=%u zero=%u slope=%u"
 )
 
 
@@ -43,6 +56,8 @@ class PhaseStepper:
             "tick_rate", DEFAULT_TICK_RATE, minval=1000
         )
         self.swap_coils = config.getboolean("swap_coils", True)
+        self.correction = self._read_correction(config)
+        self.correction_on = True
         # The driver first, so that its SPI bus is configured on the mcu before
         # config_phase_stepper is sent
         tmc = self._load_driver(config)
@@ -83,6 +98,7 @@ class PhaseStepper:
         self.reactor = printer.get_reactor()
         self.stop_cmd = self.stop_query_cmd = None
         self.start_cmd = None
+        self.correction_cmd = self.fade_cmd = None
         self.segment_tag = None
         self.toolhead = self.stepper = self.enable_line = None
         # Phase mode state
@@ -95,6 +111,25 @@ class PhaseStepper:
         printer.register_event_handler("klippy:shutdown", self._handle_shutdown)
         printer.register_event_handler(
             "gcode:request_restart", self._handle_request_restart
+        )
+        # Register commands
+        gcode = printer.lookup_object("gcode")
+        name = self.stepper_name
+        if not printer.lookup_objects("phase_stepping"):
+            # The first section also answers for all
+            gcode.register_mux_command(
+                "SET_PHASE_STEPPING",
+                "STEPPER",
+                None,
+                self.cmd_SET_PHASE_STEPPING_ALL,
+                desc=self.cmd_SET_PHASE_STEPPING_help,
+            )
+        gcode.register_mux_command(
+            "SET_PHASE_STEPPING",
+            "STEPPER",
+            name,
+            self.cmd_SET_PHASE_STEPPING,
+            desc=self.cmd_SET_PHASE_STEPPING_help,
         )
 
     def _load_driver(self, config):
@@ -155,6 +190,8 @@ class PhaseStepper:
             STOP_CMD, STOP_RESPONSE, oid=self.oid, cq=cq
         )
         self.start_cmd = self.mcu.lookup_command(START_CMD, cq=cq)
+        self.correction_cmd = self.mcu.lookup_command(CORRECTION_CMD)
+        self.fade_cmd = self.mcu.lookup_command(FADE_CMD)
         self.segment_tag = self.mcu.lookup_command(
             SEGMENT_CMD
         ).get_command_tag()
@@ -167,6 +204,7 @@ class PhaseStepper:
         stepper_enable = printer.lookup_object("stepper_enable")
         self.enable_line = stepper_enable.lookup_enable(self.stepper_name)
         self.enable_line.register_state_callback(self._handle_stepper_enable)
+        self.set_correction(self.correction)
         self._register_homing_leave_first()
         # After the handlers registered while the config was read
         printer.register_event_handler(
@@ -535,7 +573,84 @@ class PhaseStepper:
     def get_status(self, eventtime):
         return {
             "mode": self.mode,
+            "correction": self._correction_status(),
         }
+
+    cmd_SET_PHASE_STEPPING_help = "Switch the phase stepping correction"
+
+    def cmd_SET_PHASE_STEPPING(self, gcmd):
+        self._switch_correction(gcmd, [self])
+
+    def cmd_SET_PHASE_STEPPING_ALL(self, gcmd):
+        peers = self.printer.lookup_objects("phase_stepping")
+        self._switch_correction(gcmd, [peer for _, peer in peers])
+
+    def _switch_correction(self, gcmd, peers):
+        on = bool(gcmd.get_int("CORRECTION", minval=0, maxval=1))
+        peers = [p for p in peers if p.correction is not None or not on]
+        if not peers:
+            raise gcmd.error("There is no correction to apply")
+        self.toolhead.wait_moves()
+        for peer in peers:
+            peer.set_correction(peer.correction, on)
+
+    def _read_correction(self, config):
+        terms = []
+        for option in ("correction_rising", "correction_falling"):
+            values = config.getlists(option, (), seps=(":", ","), parser=float)
+            try:
+                terms.append(parse_terms(values))
+            except ValueError as e:
+                raise config.error(
+                    "Invalid %s in section '%s': %s"
+                    % (option, config.get_name(), e)
+                )
+        return Correction(*terms) if any(terms) else None
+
+    def _correction_status(self):
+        if self.correction is None:
+            return "none"
+        return "on" if self.correction_on else "off"
+
+    def set_correction(self, correction, on=True):
+        """Apply a Correction, or None for none, with the speeds of its fades
+        in mm/s of the stepper. The stepper has to stand still."""
+        self.correction, self.correction_on = correction, on
+        # Zeros are sent too: the mcu can hold an earlier correction
+        active = correction if correction and on else ([], [])
+        for falling, terms in enumerate(active):
+            self._send_terms(falling, terms)
+
+    def get_correction_state(self):
+        return self.correction, self.correction_on
+
+    def save_correction(self, configfile):
+        section = "phase_stepping %s" % (self.stepper_name,)
+        rising, falling = self.correction or ([], [])
+        configfile.set(section, "correction_rising", format_terms(rising))
+        configfile.set(section, "correction_falling", format_terms(falling))
+
+    def _send_terms(self, falling, terms):
+        # The table holds what applies at every speed
+        table = build_correction_table([t[:3] for t in terms if not t.fade])
+        for offset in range(0, PHASE_UNITS, CORRECTION_CHUNK):
+            chunk = table[offset : offset + CORRECTION_CHUNK]
+            data = b"".join(v.to_bytes(2, "little", signed=True) for v in chunk)
+            self.correction_cmd.send([self.oid, falling, offset, data])
+        fade = (0,) * 6
+        # At most one term fades
+        for t in terms:
+            if t.fade:
+                units_per_mm = abs(self._units_per_mm())
+                fade = encode_fade(
+                    t.h,
+                    t.size,
+                    t.angle,
+                    t.fade[0] * units_per_mm,
+                    t.fade[1] * units_per_mm,
+                    self.mcu.seconds_to_clock(1.0),
+                )
+        self.fade_cmd.send([self.oid, falling, *fade])
 
 
 def load_config_prefix(config):

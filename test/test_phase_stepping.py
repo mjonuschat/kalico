@@ -13,8 +13,9 @@ import pytest
 from tmc_setup import config, make_current_helper, make_fields
 
 from klippy import chelper
+from klippy.extras import phase_math
 from klippy.extras import phase_stepping as ps_mod
-from klippy.gcode import CommandError
+from klippy.gcode import CommandError, GCodeCommand
 from klippy.kinematics.cartesian import CartKinematics
 from klippy.kinematics.corexy import CoreXYKinematics
 
@@ -263,6 +264,11 @@ class Rig:
     def _queue_msg(self, emitter, clock, data, count):
         self.segments.append((clock, data))
 
+    def command(self, cmd, stepper="stepper_x", **params):
+        output = SimpleNamespace(respond_info=None, respond_raw=None)
+        gcmd = GCodeCommand(output, cmd, cmd, params, None, None)
+        self.commands[cmd, stepper](gcmd)
+
     def fire(self, event, *args):
         for cb in self.printer.event_handlers.get(event, []):
             cb(*args)
@@ -341,6 +347,120 @@ def test_configs_that_work():
 def test_an_earlier_run_still_in_phase_mode_is_stopped():
     # Kalico can end without a word. Starting again would shut the mcu down.
     assert Rig().mcu.restart_cmds == ["phase_stepper_stop oid=1"]
+
+
+# The correction
+
+SAVED = dict(
+    correction_rising="1:0.015:-3.11, 4:0.0292:-0.039:30:60",
+    correction_falling="2:0.03:1.0:80:120, 4:0.01:0.5",
+)
+
+
+def on_the_mcu(rig, motor=None):
+    """[(table, fade)] after all messages, for a rising and a falling phase"""
+    tables, fades = [[None] * 1024, [None] * 1024], [None, None]
+    oid = (motor or rig.ps).oid
+    for name, *args in rig.log:
+        if args[:1] != [oid]:
+            continue
+        if name == "phase_stepper_set_correction":
+            _, falling, offset, data = args
+            for i in range(0, len(data), 2):
+                tables[falling][offset + i // 2] = int.from_bytes(
+                    data[i : i + 2], "little", signed=True
+                )
+        elif name == "phase_stepper_set_fade":
+            fades[args[1]] = tuple(args[2:])
+    return list(zip(tables, fades))
+
+
+def expected(rising=(), falling=()):
+    result = []
+    for terms in (rising, falling):
+        fade = (0,) * 6
+        for h, size, angle, *speeds in terms:
+            if speeds:
+                per_mm = 16.0 / STEP
+                speeds = [v * per_mm for v in speeds]
+                fade = phase_math.encode_fade(h, size, angle, *speeds, MCU_FREQ)
+        always = [term for term in terms if len(term) == 3]
+        result.append((phase_math.build_correction_table(always), fade))
+    return result
+
+
+SAVED_STATE = expected(
+    [(1, 0.015, -3.11), (4, 0.0292, -0.039, 30.0, 60.0)],
+    [(2, 0.03, 1.0, 80.0, 120.0), (4, 0.01, 0.5)],
+)
+
+
+def test_a_correction_that_was_off_is_restored_as_off():
+    # as after a failed calibration
+    rig = Rig(**SAVED)
+    rig.command("SET_PHASE_STEPPING", CORRECTION="0")
+    before = rig.ps.get_correction_state()
+    term = phase_math.Term(1, 0.02, 0.0, None)
+    rig.ps.set_correction(phase_math.Correction([term], []))
+    assert on_the_mcu(rig) == expected([(1, 0.02, 0.0)])
+    rig.ps.set_correction(*before)
+    assert on_the_mcu(rig) == expected()
+    assert rig.ps.get_status(0.0)["correction"] == "off"
+
+
+def test_the_command_for_all_motors_and_for_one():
+    rig = Rig(**SAVED)
+    motors = [
+        rig.ps,
+        rig.add("stepper_y", correction_rising="2:0.01:0.5"),
+        rig.add("stepper_z"),
+    ]
+    corrected = [SAVED_STATE, expected([(2, 0.01, 0.5)]), expected()]
+
+    def states():
+        return [on_the_mcu(rig, motor) for motor in motors]
+
+    def status():
+        return [motor.get_status(0.0)["correction"] for motor in motors]
+
+    assert (states(), status()) == (corrected, ["on", "on", "none"])
+    rig.log.clear()
+    rig.command("SET_PHASE_STEPPING", None, CORRECTION="0")
+    assert rig.log[0] == ("wait_moves",)
+    assert (states(), status()) == ([expected()] * 3, ["off", "off", "none"])
+    rig.command("SET_PHASE_STEPPING", None, CORRECTION="1")
+    assert (states(), status()) == (corrected, ["on", "on", "none"])
+    rig.command("SET_PHASE_STEPPING", "stepper_y", CORRECTION="0")
+    corrected[1] = expected()
+    assert (states(), status()) == (corrected, ["on", "off", "none"])
+
+
+def test_without_a_correction_an_earlier_one_is_cleared():
+    # the mcu keeps it when only the host restarts
+    rig = Rig()
+    assert on_the_mcu(rig) == expected()
+    for stepper in ("stepper_x", None):
+        with pytest.raises(CommandError, match="no correction"):
+            rig.command("SET_PHASE_STEPPING", stepper, CORRECTION="1")
+
+
+def test_saved_values_read_back_the_same():
+    ps, saved = Rig(**SAVED).ps, {}
+    ps.save_correction(
+        SimpleNamespace(set=lambda section, o, v: saved.update({o: v}))
+    )
+    assert len(saved) == 2 and ps.get_correction_state()[0] is not None
+    assert (
+        Rig(**saved).ps.get_correction_state()[0]
+        == ps.get_correction_state()[0]
+    )
+
+
+def test_a_bad_correction_names_its_option_and_section():
+    with pytest.raises(
+        configparser.Error, match="correction_rising.*stepper_x.*17"
+    ):
+        Rig(correction_rising="17:0.01:0")
 
 
 # Entering and leaving
