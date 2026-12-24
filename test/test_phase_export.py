@@ -226,6 +226,12 @@ def test_pieces_follow_the_motion(shaper, name):
     assert pieces[-1].time <= motion.end + post + SLACK
 
 
+@pytest.mark.parametrize("kind", [b"+", b"-"])
+def test_corexy_with_a_shaper_for_each_axis(kind):
+    motion = Motion("corner", x="mzv", y="ei", kind=kind)
+    check(motion, motion.export())
+
+
 def test_unshaped_pieces_are_exact_and_as_long_as_the_moves():
     # the longest piece is half as long as the cruise
     for name, count in (("move", 4), ("arc", 40)):
@@ -241,6 +247,73 @@ def test_unshaped_pieces_are_exact_and_as_long_as_the_moves():
 def test_moves_shorter_than_the_shortest_piece(name, shaper):
     motion = Motion(name, x=shaper)
     check(motion, motion.export())
+
+
+@pytest.mark.parametrize("shapers", [{}, dict(x="mzv"), dict(y="mzv")])
+def test_a_move_of_the_other_axis(shapers):
+    assert Motion("other-axis", **shapers).export() == []
+    # and its shaper
+    if "y" in shapers:
+        assert Motion("move", y="mzv").export() == Motion("move").export()
+
+
+@pytest.mark.parametrize("shaper", [None, "mzv"])
+@pytest.mark.parametrize("window", [0.25, 1e-3])
+def test_windows_give_the_same_motion(shaper, window):
+    motion = Motion("arc", x=shaper)
+    check(motion, motion.export(window))
+
+
+@pytest.mark.parametrize("shaper", [None, "mzv"])
+def test_a_window_shorter_than_the_shortest_piece_waits(shaper):
+    motion = Motion("move", x=shaper)
+    assert motion.call(1.1, 1.1 + 0.4 * MIN_DURATION) == ([], 1.1)
+    end = 1.1 + 1.2 * MIN_DURATION
+    ((piece,), next_time) = motion.call(1.1, end)
+    assert piece.time == 1.1 and next_time == pytest.approx(end)
+
+
+def test_a_rest_in_a_used_buffer_stands_still():
+    motion = Motion("move")
+    memory = ffi_main.buffer(OUT)
+    memory[:] = b"\x41" * len(memory)
+    (*_, rest), _ = motion.call(0.0, 3.0)
+    assert rest.c1 == rest.c2 == 0.0
+
+
+@pytest.mark.parametrize("size", [1, 8])
+def test_a_full_buffer_is_continued(size):
+    motion = Motion("arc", x="mzv")
+    assert motion.export(size=size) == motion.export()
+
+
+def test_windows_that_end_near_the_ends_of_the_motion():
+    motion = Motion("move", x="mzv")
+    end = motion.export()[-1].time
+    # before the move that starts it, too late for one more piece, and with it
+    for window in (1.0 - 0.002, end - 0.4 * MIN_DURATION, end):
+        first, next_time = motion.call(0.0, window)
+        assert first and next_time <= window + MIN_DURATION
+        check(motion, first + motion.call(next_time, 3.0)[0])
+
+
+@pytest.mark.parametrize("start", [1e5, 4e6])
+def test_large_print_times(start):
+    motion = Motion("arc", x="mzv", start=start)
+    pieces = motion.export()
+    check(motion, pieces)
+    assert len(pieces) == len(Motion("arc", x="mzv").export())
+    # The host joins pieces by their times, to half a tick at 520 MHz
+    for p, following in zip(pieces, pieces[1:]):
+        assert abs(p.time + p.duration - following.time) < 0.5 / 520e6
+
+
+@pytest.mark.parametrize("shaper", [None, "mzv"])
+def test_a_stepper_without_a_motion_queue(shaper):
+    # Z tilt and gantry leveling take it away while they flush
+    motion = Motion("move", x=shaper)
+    ffi_lib.itersolve_set_trapq(motion.sk, ffi_main.NULL, 0.0125)
+    assert motion.call(0.0, 3.0) == ([], 3.0)
 
 
 def test_nothing_without_moves():
