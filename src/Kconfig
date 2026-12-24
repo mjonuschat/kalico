@@ -288,6 +288,10 @@ config WANT_INDX_HEATER
     bool "Bondtech INDX Heater"
     depends on MACH_SAME51J19 && CLOCK_REF_X25M_XOSC0 && SAMD51_FREQ_120
     select HAVE_SOFTWARE_DIVIDE_REQUIRED
+config WANT_PHASE_STEPPING
+    bool "Support TMC phase stepping"
+    depends on MACH_STM32H7 && WANT_GPIO_SPI
+    default n
 
 comment "LCD chips"
 config WANT_ST7920

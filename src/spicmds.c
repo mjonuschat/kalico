@@ -9,6 +9,7 @@
 #include "board/gpio.h" // gpio_out_write
 #include "basecmd.h" // oid_alloc
 #include "command.h" // DECL_COMMAND
+#include "phase_stepping.h" // phase_bus_lock
 #include "sched.h" // DECL_SHUTDOWN
 #include "spi_software.h" // spi_software_setup
 #include "spicmds.h" // spidev_transfer
@@ -19,6 +20,10 @@ struct spidev_s {
         struct spi_software *spi_software;
     };
     struct gpio_out pin;
+#if CONFIG_WANT_PHASE_STEPPING
+    // set when a phase stepper drives the device on this spidev
+    struct phase_stepper *phase_stepper;
+#endif
     uint8_t flags;
 };
 
@@ -101,6 +106,28 @@ spidev_get_cs_pin(struct spidev_s *spi)
     return spi->pin;
 }
 
+// The bus and pin of a device on a hardware bus with an active low chip
+// select. Returns 0 for any other device.
+int
+spidev_get_hardware(struct spidev_s *spi, struct spi_config *config
+                    , struct gpio_out *cs)
+{
+    if ((spi->flags & (SF_HARDWARE | SF_HAVE_PIN | SF_CS_ACTIVE_HIGH))
+        != (SF_HARDWARE | SF_HAVE_PIN))
+        return 0;
+    *config = spi->spi_config;
+    *cs = spi->pin;
+    return 1;
+}
+
+#if CONFIG_WANT_PHASE_STEPPING
+void
+spidev_set_phase_stepper(struct spidev_s *spi, struct phase_stepper *ps)
+{
+    spi->phase_stepper = ps;
+}
+#endif
+
 void
 spidev_transfer(struct spidev_s *spi, uint8_t receive_data
                 , uint8_t data_len, uint8_t *data)
@@ -109,6 +136,16 @@ spidev_transfer(struct spidev_s *spi, uint8_t receive_data
     if (!(flags & (SF_SOFTWARE|SF_HARDWARE)))
         // Not yet initialized
         return;
+
+    // Phase stepping frames share the hardware bus from an irq
+    int phase_lock = CONFIG_WANT_PHASE_STEPPING && flags & SF_HARDWARE;
+    if (phase_lock)
+        phase_bus_lock(spi->spi_config);
+#if CONFIG_WANT_PHASE_STEPPING
+    if (spi->phase_stepper)
+        phase_stepper_host_transfer(spi->phase_stepper, receive_data
+                                    , data_len, data);
+#endif
 
     if (CONFIG_WANT_SOFTWARE_SPI && flags & SF_SOFTWARE)
         spi_software_prepare(spi->spi_software);
@@ -125,6 +162,9 @@ spidev_transfer(struct spidev_s *spi, uint8_t receive_data
 
     if (flags & SF_HAVE_PIN)
         gpio_out_write(spi->pin, !(flags & SF_CS_ACTIVE_HIGH));
+
+    if (phase_lock)
+        phase_bus_unlock(spi->spi_config);
 }
 
 void
@@ -178,6 +218,10 @@ DECL_COMMAND(command_config_spi_shutdown,
 void
 spidev_shutdown(void)
 {
+    // Let a phase stepping frame finish before chip selects are raised
+    if (CONFIG_WANT_PHASE_STEPPING)
+        phase_bus_shutdown();
+
     // Cancel any transmissions that may be in progress
     uint8_t oid;
     struct spidev_s *spi;
