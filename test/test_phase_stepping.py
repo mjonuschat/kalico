@@ -1,5 +1,6 @@
 # Test what the phase_stepping host module does with the answers of the
-# micro-controller and the driver.
+# micro-controller and the driver. test_phase_stepping_run.py tests the
+# motion, in real Kalico runs.
 #
 # Copyright (C) 2026  Kalico contributors
 #

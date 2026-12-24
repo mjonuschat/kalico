@@ -55,3 +55,10 @@ def config_root(request, tmp_path):
     tmp_config_root = tmp_path / "printer"
     shutil.copytree(src, tmp_config_root)
     yield tmp_config_root
+
+
+@pytest.fixture
+def phase_dictionary(request):
+    """Of a firmware with phase stepping."""
+    folder = pathlib.Path.cwd() / request.config.getoption("dictdir")
+    return folder / "stm32h723-phase.dict"
