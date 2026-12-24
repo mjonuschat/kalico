@@ -662,4 +662,5 @@ class PhaseStepper:
 
 
 def load_config_prefix(config):
+    config.get_printer().load_object(config, "phase_stepping_calibrate")
     return PhaseStepper(config)

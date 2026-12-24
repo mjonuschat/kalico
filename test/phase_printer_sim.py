@@ -114,12 +114,129 @@ def error(size, angle):
     return size * cmath.exp(1j * angle)
 
 
+######################################################################
+# In a real Kalico run: the accelerometer feels the motors' errors
+######################################################################
+
 ERRORS = (
     {1: error(0.015, 0.4), 2: error(0.03, 2.0), 4: error(0.03, 1.2)},
     {1: error(0.012, -2.5), 2: error(0.04, 1.0), 4: error(0.01, 0.3)},
 )
 
 
+def known_errors(number, falling):
+    """The errors of a motor: others while its phase falls."""
+    turn = cmath.exp(1j) if falling else 1.0
+    return {h: turn * e for h, e in ERRORS[number].items()}
+
+
 def farther(hz):
     """How the head feels the second motor compared with the first."""
     return 0.8 * np.exp(0.02j * np.asarray(hz))
+
+
+class Accelerometer:
+    """Replaces [adxl345]. Feels the belt that a move turns."""
+
+    fails_on, scale = None, 1.0
+
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.name = "adxl345"
+        self.limits = None
+        self.sim = Printer([], frames=(68.0, 98.0), chip=LIS2DW)
+
+    def start_internal_client(self):
+        toolhead = self.printer.lookup_object("toolhead")
+        status = toolhead.get_status(0.0)
+        limits = status["max_accel"], status["minimum_cruise_ratio"]
+        self.limits = self.limits or limits
+        assert limits == self.limits, "not restored after the last move"
+        self.start = toolhead.get_last_move_time()
+        return self
+
+    def finish_measurements(self):
+        toolhead = self.printer.lookup_object("toolhead")
+        self.end = toolhead.get_last_move_time()
+        toolhead.wait_moves()
+
+    def _way(self):
+        """Times, positions along the moves in mm, and the moves' ends."""
+        trapq = self.printer.lookup_object("motion_report").dtrapqs["toolhead"]
+        moves, _memory = trapq.extract_trapq(self.start, self.end)
+        moves = [m for m in moves if m.accel or m.start_v]
+        times = np.arange(self.start, self.end, 1.0 / self.sim.chip[0])
+        way, speed = np.zeros_like(times), np.zeros_like(times)
+        done = 0.0
+        for m in moves:
+            t = np.clip(times - m.print_time, 0.0, m.move_t)
+            way += (m.start_v + 0.5 * m.accel * t) * t
+            inside = (times >= m.print_time) & (t < m.move_t)
+            speed[inside] = m.start_v + m.accel * t[inside]
+            done += (m.start_v + 0.5 * m.accel * m.move_t) * m.move_t
+        first = moves[0]
+        start = (first.start_x, first.start_y, first.start_z)
+        end = [
+            p + r * done
+            for p, r in zip(start, (first.x_r, first.y_r, first.z_r))
+        ]
+        return times, way / done, speed / done, start, end
+
+    def _check_room(self, *points):
+        """The head stays in the middle half of the bed."""
+        toolhead = self.printer.lookup_object("toolhead")
+        status = toolhead.get_status(0.0)
+        ends = zip(status["axis_minimum"], status["axis_maximum"])
+        for axis, (low, high) in enumerate(list(ends)[:2]):
+            for point in points:
+                part = (point[axis] - low) / (high - low)
+                assert 0.249 < part < 0.751, points
+
+    def get_samples(self):
+        times, part, speed, start, end = self._way()
+        self._check_room(start, end)
+        motors, cycles = [], 0.0
+        for _, ps in self.printer.lookup_objects("phase_stepping"):
+            first, last = ps.phase_at(start), ps.phase_at(end)
+            if abs(last - first) < 1.0:
+                continue
+            if ps.stepper_name == self.fails_on:
+                raise self.printer.command_error("The accelerometer failed")
+            cycles = abs(last - first) / UNITS
+            number = len(motors)
+            errors = known_errors(number, last < first)
+            motor = Motor(
+                {h: self.scale * e for h, e in errors.items()},
+                sense=1 if last > first else -1,
+                offset=first,
+                felt=farther if number else (lambda hz: 1.0),
+            )
+            correction, on = ps.get_correction_state()
+            if correction is not None and on:
+                per_cycle = 1.0 / ps.get_cycle_length()
+                motor.correction = type(correction)(
+                    *(
+                        [
+                            t._replace(
+                                fade=t.fade
+                                and tuple(v * per_cycle for v in t.fade)
+                            )
+                            for t in terms
+                        ]
+                        for terms in correction
+                    )
+                )
+            motors.append(motor)
+        self.sim.motors = motors
+        speed = np.maximum(speed * cycles, 1e-6)
+        accel = self.sim._record(part * cycles, speed, times, 1).accel
+        # Something else shakes the head before and after the move
+        accel[(part <= 0.0) | (part >= 1.0)] += 1e6
+        return np.column_stack([times, accel])
+
+
+def install(fails_on=None, scale=1.0):
+    from klippy.extras import adxl345
+
+    Accelerometer.fails_on, Accelerometer.scale = fails_on, scale
+    adxl345.load_config = Accelerometer

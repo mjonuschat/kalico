@@ -1,14 +1,19 @@
-# Phase stepping calibration: record the vibration of a belt
+# Phase stepping calibration: measure and correct the errors of the motors
 #
 # Copyright (C) 2026  Kalico contributors
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import contextlib
 import importlib
+import logging
 import math
 from collections import namedtuple
 
 from klippy.kinematics.cartesian import CartKinematics
 from klippy.kinematics.corexy import CoreXYKinematics
+
+from . import shaper_calibrate
+from .phase_math import Correction
 
 # Lowest speed, in electrical cycles per second
 LOWEST = 12.5
@@ -269,3 +274,266 @@ class Recorder:
             moves[0].print_time,
             last.print_time + last.move_t,
         )
+
+
+@contextlib.contextmanager
+def restored_on_failure(motors):
+    """On any error the corrections of the motors are as they were."""
+    states = [motor.get_correction_state() for motor in motors]
+    try:
+        yield
+    except BaseException:
+        for motor, state in zip(motors, states):
+            try:
+                motor.set_correction(*state)
+            except Exception:
+                # After a shutdown nothing can be sent, and the next start
+                # sends the correction again
+                logging.exception(
+                    "phase calibration: could not restore %s",
+                    motor.stepper_name,
+                )
+        raise
+
+
+class BeltCalibration:
+    def __init__(self, printer, belt, recorder, background, info, count):
+        self.printer, self.belt, self.recorder = printer, belt, recorder
+        # Runs a calculation without holding up Kalico
+        self.background = background
+        self.info = info
+        # Which belt this is, such as 1/2
+        self.count = count
+        self.math = recorder.math
+        # Per direction, for each motor whether its phase rises
+        self.rising = {}
+        self.turns = {}
+
+    def _apply(self, corrections):
+        toolhead = self.printer.lookup_object("toolhead")
+        toolhead.wait_moves()
+        for motor, correction in zip(self.belt.motors, corrections):
+            motor.set_correction(correction)
+        toolhead.dwell(0.1)
+
+    def _nothing(self):
+        return [None] * len(self.belt.motors)
+
+    def _sweeps(self):
+        """{direction: survey}"""
+        runs = {1: [], -1: []}
+        for top in self.recorder.tops():
+            for direction in runs:
+                runs[direction].append(self.recorder.sweep(top, direction))
+        return {
+            d: self.background(self.math.survey, (r, LOWEST))
+            for d, r in runs.items()
+        }
+
+    def _probe(self, speed):
+        """{direction: {harmonic: Point}}"""
+        plain, probes = {}, {1: [], -1: []}
+        self._apply(self._nothing())
+        for d in probes:
+            plain[d] = self.recorder.steady(speed, d)
+            ends = [phase[-1] - phase[0] for phase in plain[d].phases]
+            self.rising[d] = [end > 0.0 for end in ends]
+            self.turns[d] = self.math.senses(plain[d])
+        for i in range(len(self.belt.motors)):
+            runs = {1: [], -1: []}
+            for c in self.math.PROBES:
+                terms = [self.math.to_term(h, c) for h in self.math.HARMONICS]
+                corrections = self._nothing()
+                corrections[i] = Correction(terms, terms)
+                self._apply(corrections)
+                for d in runs:
+                    runs[d].append(self.recorder.steady(speed, d))
+            for d in runs:
+                probes[d].append(runs[d])
+        return {
+            d: self.background(self.math.identify, (plain[d], probes[d]))
+            for d in probes
+        }
+
+    def _progress(self, message):
+        self.info("%s belt (%s): %s" % (self.belt.name, self.count, message))
+
+    def _corrections(self, solutions):
+        """One Correction per motor. solutions: {direction: {harmonic:
+        Solution}}"""
+        result = []
+        for i in range(len(self.belt.motors)):
+            terms = {True: [], False: []}
+            for d, found in solutions.items():
+                for h, solution in found.items():
+                    fade = solution.fade and tuple(
+                        v * self.belt.cycle for v in solution.fade
+                    )
+                    terms[self.rising[d][i]].append(
+                        self.math.to_term(h, solution.values[i], fade)
+                    )
+            correction = Correction(terms[True], terms[False])
+            result.append(correction if any(correction) else None)
+        return result
+
+    def run(self):
+        """Calibrate and leave the correction applied."""
+        calc = self.math
+        self._apply(self._nothing())
+        self._progress("finding the speeds that shake most")
+        first, second = self._sweeps(), self._sweeps()
+        speeds = self.background(
+            calc.pick_speeds,
+            (
+                [[first[d], second[d]] for d in (1, -1)],
+                LOWEST,
+                self.recorder.highest,
+            ),
+        )
+        points = {d: {h: [] for h in calc.HARMONICS} for d in (1, -1)}
+        for i, speed in enumerate(speeds):
+            # The speed of the toolhead, not of the motor
+            self._progress(
+                "measuring at %.0f mm/s (%d of %d)"
+                % (
+                    speed * self.belt.cycle / self.belt.ratio,
+                    i + 1,
+                    len(speeds),
+                )
+            )
+            for d, found in self._probe(speed).items():
+                for h, point in found.items():
+                    points[d][h].append(point)
+        solutions = {
+            d: self.background(calc.fit, (points[d], self.turns[d]))
+            for d in points
+        }
+        self._progress("refining")
+        self._apply(self._corrections(solutions))
+        rest = {1: [], -1: []}
+        for speed in speeds:
+            for d in rest:
+                recording = self.recorder.steady(speed, d)
+                rest[d].append(self.background(calc.sizes, (recording,)))
+        solutions = {
+            d: self.background(
+                calc.refine, (points[d], rest[d], solutions[d], self.turns[d])
+            )
+            for d in points
+        }
+        self._apply(self._corrections(solutions))
+        self._progress("checking")
+        after = self._sweeps()
+        self._drop_what_does_not_help(solutions, first, second, after)
+        self._report(solutions, first, second, after)
+        return solutions
+
+    def _drop_what_does_not_help(self, solutions, first, second, after):
+        dropped = []
+        for d, found in solutions.items():
+            for h in list(found):
+                if h in after[d] and self.math.helps(
+                    h, first[d][h], second[d][h], after[d][h], found[h].fade
+                ):
+                    continue
+                dropped.append(h)
+                del found[h]
+                # What it did is undone
+                after[d][h] = first[d][h]
+        if dropped:
+            self._apply(self._corrections(solutions))
+            self.info(
+                "%s belt: correcting %s does not help and is left out"
+                % (
+                    self.belt.name,
+                    ", ".join("H%d" % h for h in sorted(set(dropped))),
+                )
+            )
+
+    def _report(self, solutions, first, second, after):
+        used = sorted({h for found in solutions.values() for h in found})
+        if not used:
+            self.info("%s belt: nothing to correct" % (self.belt.name,))
+            return
+        before = self.math.total([first[1], second[1], first[-1], second[-1]])
+        now = self.math.total([after[1], after[-1]])
+        self.info(
+            "%s belt: %.2f -> %.2f um (%.0f %% less)"
+            % (self.belt.name, before, now, 100.0 * (1.0 - now / before))
+        )
+
+
+class PhaseSteppingCalibrate:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.printer.lookup_object("gcode").register_command(
+            "PHASE_STEPPING_CALIBRATE",
+            self.cmd_PHASE_STEPPING_CALIBRATE,
+            desc=self.cmd_PHASE_STEPPING_CALIBRATE_help,
+        )
+
+    def _chips(self, tester, belt):
+        """The accelerometers that feel the belt."""
+        axes = [a for a, part in zip("xy", belt.direction) if part]
+        return [
+            chip
+            for chip_axis, chip in tester.accel_chips
+            if any(axis in chip_axis for axis in axes)
+        ]
+
+    def _check(self, gcmd, belts):
+        toolhead = self.printer.lookup_object("toolhead")
+        eventtime = self.printer.get_reactor().monotonic()
+        homed = toolhead.get_status(eventtime)["homed_axes"]
+        if not {"x", "y", "z"} <= set(homed):
+            raise gcmd.error("Must home all axes first")
+        for belt in belts:
+            for motor in belt.motors:
+                if motor.mode != "phase":
+                    raise gcmd.error(
+                        "Stepper %s is not in phase stepping mode"
+                        % (motor.stepper_name,)
+                    )
+
+    cmd_PHASE_STEPPING_CALIBRATE_help = (
+        "Measure and correct the errors of the phase-stepped X/Y motors"
+    )
+
+    def cmd_PHASE_STEPPING_CALIBRATE(self, gcmd):
+        # Complains if numpy is missing
+        helper = shaper_calibrate.ShaperCalibrate(self.printer)
+        tester = self.printer.lookup_object("resonance_tester", None)
+        if tester is None:
+            raise gcmd.error("Phase calibration needs [resonance_tester]")
+        belts = find_belts(self.printer)
+        self._check(gcmd, belts)
+        recorders = [
+            Recorder(
+                self.printer,
+                belt,
+                self._chips(tester, belt),
+            )
+            for belt in belts
+        ]
+        with restored_on_failure([m for b in belts for m in b.motors]):
+            for i, (belt, recorder) in enumerate(zip(belts, recorders)):
+                BeltCalibration(
+                    self.printer,
+                    belt,
+                    recorder,
+                    helper.background_process_exec,
+                    gcmd.respond_info,
+                    "%d/%d" % (i + 1, len(belts)),
+                ).run()
+        configfile = self.printer.lookup_object("configfile")
+        for belt in belts:
+            for motor in belt.motors:
+                motor.save_correction(configfile)
+        gcmd.respond_info(
+            "The SAVE_CONFIG command will update the printer config file\n"
+            "with these corrections and restart the printer."
+        )
+
+
+def load_config(config):
+    return PhaseSteppingCalibrate(config)
