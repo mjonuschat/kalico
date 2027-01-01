@@ -239,6 +239,7 @@ class Rig:
         chain_len=1,
         inverted=False,
         hold_current=None,
+        before_connect=lambda: None,
         **values,
     ):
         self.steppers[name] = FakeStepper(name, inverted)
@@ -256,8 +257,15 @@ class Rig:
         ps.syncemitter_queue_msg = self._queue_msg
         self.printer.objects[section] = ps
         ps._build_config()
+        before_connect()
         ps._handle_connect()
         return ps
+
+    def fan_registers(self):
+        self.printer.register_event_handler(
+            "gcode:request_restart",
+            lambda print_time: self.log.append(("fan off", print_time)),
+        )
 
     def _register_command(self, cmd, key, value, func, desc=None):
         self.commands[cmd, value] = func
@@ -581,6 +589,20 @@ def test_when_the_motor_leaves(event, at_once):
     rig.finish_command()
     assert len(rig.sent("phase_stepper_stop")) == 1
     assert not rig.printer.shutdowns
+
+
+def test_a_restart_switches_outputs_off_before_the_motor_leaves():
+    rig = Rig()
+    # As a fan does it: registered while the config is read, here after the
+    # phase stepper
+    ps = rig.add("stepper_y", before_connect=rig.fan_registers)
+    ps.enter()
+    rig.fire("gcode:request_restart", 1.0)
+    # Leaving waits, and the time of the event would be in the past
+    assert rig.sent("fan off", "phase_stepper_stop") == [
+        "fan off",
+        "phase_stepper_stop",
+    ]
 
 
 def test_a_shutdown_resets_the_mode_without_messages():

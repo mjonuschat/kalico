@@ -109,9 +109,6 @@ class PhaseStepper:
         motion_queuing.register_flush_callback(self._flush)
         printer.register_event_handler("klippy:connect", self._handle_connect)
         printer.register_event_handler("klippy:shutdown", self._handle_shutdown)
-        printer.register_event_handler(
-            "gcode:request_restart", self._handle_request_restart
-        )
         # Register commands
         gcode = printer.lookup_object("gcode")
         name = self.stepper_name
@@ -215,6 +212,12 @@ class PhaseStepper:
         )
         printer.register_event_handler(
             "force_move:manual_move_begin", self._handle_manual_move_begin
+        )
+        # Leaving waits for the motion to end. Handlers registered while the
+        # config was read come first, because those of fans switch off at the
+        # print time of the event, which would be in the past after the wait.
+        printer.register_event_handler(
+            "gcode:request_restart", self._handle_request_restart
         )
 
     def _mcu_peers(self):
