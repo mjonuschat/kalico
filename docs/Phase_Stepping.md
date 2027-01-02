@@ -54,8 +54,9 @@ This takes about 20 minutes.
 
 For each belt the console shows what happened to each harmonic (H1, H2 and H4)
 while the motor turns either way (rising and falling): it is on, fades out above
-a speed, or is left out, with the reason. The measurements of each belt are saved
-to `/tmp/phase_calibration_*.json`. Copy these files if you want to report a
+a speed, or is left out, with the reason. Fade speeds are belt speeds, as in
+`printer.cfg`. On CoreXY a belt runs up to 1.41 times as fast as the head. The
+measurements of each belt are saved to `/tmp/phase_calibration_*.json`. Copy these files if you want to report a
 problem, as `/tmp` is emptied at a reboot.
 
 Calibrate again after changing a motor, a driver, its current, its chopper

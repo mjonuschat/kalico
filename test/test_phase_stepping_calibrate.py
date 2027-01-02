@@ -257,3 +257,15 @@ calc.helps = lambda h, *curves: h != 2 and helps(h, *curves)
     checked, final = map(tables, motor.corrections[-2:])
     assert (checked[:, 1:3] > 100).all()
     assert (final[:, 1] > 100).all() and (final[:, 2] < 1).all()
+
+
+def test_fade_speeds_are_reported_as_saved():
+    """In mm/s of the belt, which is faster than the head on a corexy."""
+    belt = cal.Belt("X", [], (0.7, 0.7), 1.4, 0.8)
+    calibration = cal.BeltCalibration(
+        None, belt, SimpleNamespace(math=calc), None, None, "1/2"
+    )
+    solution = calc.Solution([], (52.5, 66.25))
+    assert calibration._state(solution, None) == (
+        "fades out from 42 to 53 mm/s of belt speed"
+    )

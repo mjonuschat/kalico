@@ -482,11 +482,9 @@ class BeltCalibration:
             return "left out (%s)" % (reason,)
         if solution.fade is None:
             return "on"
-        # The speed of the toolhead
-        start, end = (
-            v * self.belt.cycle / self.belt.ratio for v in solution.fade
-        )
-        return "fades out from %.0f to %.0f mm/s" % (start, end)
+        # As saved. The head is as fast as the belt only in some directions.
+        start, end = (v * self.belt.cycle for v in solution.fade)
+        return "fades out from %.0f to %.0f mm/s of belt speed" % (start, end)
 
     def _report(self, solutions, left_out, first, second, after):
         # Rising first, as seen by the first motor
