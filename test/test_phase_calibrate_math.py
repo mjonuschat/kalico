@@ -250,3 +250,13 @@ def test_helps():
     # what happens above the fade is not its doing
     high = lambda v: np.where(v < 60, 0.2, 1.5) * flat(v)  # noqa: E731
     assert helps(high, fade=(30.0, 60.0))
+
+
+def test_helps_where_a_resonance_is_small_motion_at_a_high_speed():
+    v = np.geomspace(12.5, 300.0, 400)
+    low = 4.0 * (12.5 / v) ** 2
+    resonance = np.exp(-((np.log(v / 120.0) / 0.15) ** 2))
+    one = (v, 1.05 * low + resonance)
+    two = (v, 0.95 * low + resonance)
+    assert pc.helps(1, one, two, (v, low + 0.3 * resonance))
+    assert not pc.helps(1, one, two, (v, low + resonance))

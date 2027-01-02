@@ -417,7 +417,8 @@ def total(surveys):
 
 def helps(h, before, again, after, fade=None):
     """Whether a harmonic is clearly smaller in total over the speeds at which
-    its correction acts, and seriously larger at none of them. before, again:
+    its correction acts, and seriously larger at none of them. Compared as
+    acceleration, else the large motion at low speeds decides. before, again:
     curves of two sweeps without a correction, after: of one with it."""
     grid = _grid([before, again, after])
     if fade is not None:
@@ -426,12 +427,10 @@ def helps(h, before, again, after, fade=None):
             return False
     one, two, now = (_at(c, grid) for c in (before, again, after))
     force = _force(h, grid, 1.0)
-    old = (one + two) / 2.0
-    differ = np.abs(one - two)
-    if (
-        now * force
-        > (old + 2.0 * differ) * force + SERIOUSLY * max(old * force)
-    ).any():
+    now = now * force
+    old = (one + two) / 2.0 * force
+    differ = np.abs(one - two) * force
+    if (now > old + 2.0 * differ + SERIOUSLY * old.max()).any():
         return False
     spread = np.sqrt(np.mean(differ**2))
     return bool(
