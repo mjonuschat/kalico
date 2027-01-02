@@ -182,14 +182,27 @@ def test_a_harmonic_that_does_not_shake_at_speed_fades_out():
 def test_a_second_harmonic_that_needs_a_fade_is_left_out():
     printer = printer_with(turning={2: 0.03, 4: 0.03})
     speeds = (15.0, 25.0, 37.5, 50.0, 75.0, 120.0, 200.0)
-    solutions = pc.fit(identify(printer, 1, speeds), [1])
+    points = identify(printer, 1, speeds)
+    solutions = pc.fit(points, [1])
     fading = [h for h, s in solutions.items() if s.fade]
     assert len(fading) == 1 and len(solutions) == 2 and 1 in solutions
+    ((_, reason),) = pc.why_left_out(points, solutions, [1]).items()
+    assert reason == "needs a fade, which another harmonic has"
 
 
 def test_a_harmonic_that_is_not_there_is_left_out():
     printer = Printer([Motor({1: ONE[1]})], chip=ADXL345)
-    assert set(pc.fit(identify(printer, 1), [1])) == {1}
+    points = identify(printer, 1)
+    solutions = pc.fit(points, [1])
+    assert set(solutions) == {1}
+    assert pc.why_left_out(points, solutions, [1]) == {
+        2: "too small to measure",
+        4: "too small to measure",
+    }
+    points[4] = []
+    assert pc.why_left_out(points, solutions, [1])[4] == (
+        "beyond the accelerometer's range"
+    )
 
 
 def test_a_harmonic_measured_at_one_speed_only():

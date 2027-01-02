@@ -383,6 +383,24 @@ def fit(points, turns):
     return dict(sorted(solutions.items()))
 
 
+def why_left_out(points, solutions, turns):
+    """{harmonic: why fit() did not correct it}"""
+    reasons = {}
+    for h, measured in points.items():
+        if h in solutions:
+            continue
+        trusted = [p for p in measured if _is_trusted(p)]
+        if not measured:
+            reasons[h] = "beyond the accelerometer's range"
+        elif not trusted:
+            reasons[h] = "too small to measure"
+        elif _best_fade(h, trusted, turns) is None:
+            reasons[h] = "would make a speed worse"
+        else:
+            reasons[h] = "needs a fade, which another harmonic has"
+    return reasons
+
+
 def refine(points, rest, solutions, turns):
     """Correct what is left. rest: for each speed the sizes() measured with
     the solutions applied, in the order of the points."""

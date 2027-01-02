@@ -4,6 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import configparser
+import json
 import pathlib
 import re
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ import numpy as np  # noqa: E402
 import phase_run  # noqa: E402
 from phase_printer_sim import known_errors, to_complex  # noqa: E402
 
+from klippy.extras import phase_calibrate_math as calc  # noqa: E402
 from klippy.extras import phase_stepping_calibrate as cal  # noqa: E402
 
 HERE = pathlib.Path(__file__).parent
@@ -221,7 +223,36 @@ calc.helps = lambda h, *curves: h != 2 and helps(h, *curves)
         tmp_path,
         setup=WITHOUT_PROCESS + reject,
     )
-    assert succeeded and "H2 does not help" in log
+    assert succeeded
+    why = "left out (no gain in the check)"
+    assert "X belt H2: rising %s, falling %s" % (why, why) in log
+    assert re.search(r"^X belt H1: rising on.*, falling on", log, re.M)
+    # Everything needed to judge it again is in a file
+    (path,) = re.findall(r"^X belt: measurements saved to (.+)$", log, re.M)
+    data = json.loads(pathlib.Path(path).read_text())
+
+    def complexes(values):
+        return [complex(*v) for v in values]
+
+    for d in ("1", "-1"):
+        points = {
+            int(h): [
+                calc.Point(
+                    speed,
+                    np.array(complexes(vibration)),
+                    [np.array(complexes(a)) for a in answers],
+                    doubt,
+                )
+                for speed, vibration, answers, doubt in found
+            ]
+            for h, found in data["points"][d].items()
+        }
+        assert set(calc.fit(points, data["turns"][d])) == {1, 2, 4}
+        curves = [data[run][d]["2"] for run in ("first", "second", "after")]
+        assert calc.helps(2, *map(np.array, curves))
+        assert data["left_out"][d] == {"2": "no gain in the check"}
+        assert set(data["solutions"][d]) == {"1", "4"}
+        assert data["rest"][d] and data["fitted"][d]["2"]
     motor = phase_run.motors_after(phase_dictionary, tmp_path)["stepper_x"]
     checked, final = map(tables, motor.corrections[-2:])
     assert (checked[:, 1:3] > 100).all()

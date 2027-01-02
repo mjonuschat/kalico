@@ -5,8 +5,10 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import contextlib
 import importlib
+import json
 import logging
 import math
+import time
 from collections import namedtuple
 
 from klippy.kinematics.cartesian import CartKinematics
@@ -276,6 +278,13 @@ class Recorder:
         )
 
 
+def _plain(value):
+    """For json: complex numbers and arrays."""
+    if isinstance(value, complex):
+        return [value.real, value.imag]
+    return value.tolist()
+
+
 @contextlib.contextmanager
 def restored_on_failure(motors):
     """On any error the corrections of the motors are as they were."""
@@ -408,6 +417,13 @@ class BeltCalibration:
             d: self.background(calc.fit, (points[d], self.turns[d]))
             for d in points
         }
+        left_out = {
+            d: self.background(
+                calc.why_left_out, (points[d], solutions[d], self.turns[d])
+            )
+            for d in points
+        }
+        fitted = solutions
         self._progress("refining")
         self._apply(self._corrections(solutions))
         rest = {1: [], -1: []}
@@ -424,35 +440,70 @@ class BeltCalibration:
         self._apply(self._corrections(solutions))
         self._progress("checking")
         after = self._sweeps()
-        self._drop_what_does_not_help(solutions, first, second, after)
-        self._report(solutions, first, second, after)
+        # The check puts the curves from before where it drops a harmonic
+        measured_after = {d: dict(curves) for d, curves in after.items()}
+        self._drop_what_does_not_help(solutions, first, second, after, left_out)
+        self._report(solutions, left_out, first, second, after)
+        self._save(
+            cycle=self.belt.cycle,
+            rising=self.rising,
+            turns=self.turns,
+            points=points,
+            rest=rest,
+            fitted=fitted,
+            solutions=solutions,
+            left_out=left_out,
+            first=first,
+            second=second,
+            after=measured_after,
+        )
         return solutions
 
-    def _drop_what_does_not_help(self, solutions, first, second, after):
-        dropped = []
+    def _drop_what_does_not_help(
+        self, solutions, first, second, after, left_out
+    ):
+        dropped = False
         for d, found in solutions.items():
             for h in list(found):
                 if h in after[d] and self.math.helps(
                     h, first[d][h], second[d][h], after[d][h], found[h].fade
                 ):
                     continue
-                dropped.append(h)
+                dropped = True
                 del found[h]
+                left_out[d][h] = "no gain in the check"
                 # What it did is undone
                 after[d][h] = first[d][h]
         if dropped:
             self._apply(self._corrections(solutions))
-            self.info(
-                "%s belt: correcting %s does not help and is left out"
-                % (
-                    self.belt.name,
-                    ", ".join("H%d" % h for h in sorted(set(dropped))),
-                )
-            )
 
-    def _report(self, solutions, first, second, after):
-        used = sorted({h for found in solutions.values() for h in found})
-        if not used:
+    def _state(self, solution, reason):
+        if solution is None:
+            return "left out (%s)" % (reason,)
+        if solution.fade is None:
+            return "on"
+        # The speed of the toolhead
+        start, end = (
+            v * self.belt.cycle / self.belt.ratio for v in solution.fade
+        )
+        return "fades out from %.0f to %.0f mm/s" % (start, end)
+
+    def _report(self, solutions, left_out, first, second, after):
+        # Rising first, as seen by the first motor
+        order = sorted(solutions, key=lambda d: not self.rising[d][0])
+        for h in self.math.HARMONICS:
+            states = [
+                "%s %s"
+                % (
+                    "rising" if self.rising[d][0] else "falling",
+                    self._state(solutions[d].get(h), left_out[d].get(h)),
+                )
+                for d in order
+            ]
+            self.info(
+                "%s belt H%d: %s" % (self.belt.name, h, ", ".join(states))
+            )
+        if not any(solutions.values()):
             self.info("%s belt: nothing to correct" % (self.belt.name,))
             return
         before = self.math.total([first[1], second[1], first[-1], second[-1]])
@@ -461,6 +512,16 @@ class BeltCalibration:
             "%s belt: %.2f -> %.2f um (%.0f %% less)"
             % (self.belt.name, before, now, 100.0 * (1.0 - now / before))
         )
+
+    def _save(self, **measurements):
+        """To judge the measurements again without measuring."""
+        path = "/tmp/phase_calibration_%s_%s.json" % (
+            self.belt.name.lower(),
+            time.strftime("%Y%m%d_%H%M%S"),
+        )
+        with open(path, "w") as f:
+            json.dump(measurements, f, default=_plain)
+        self.info("%s belt: measurements saved to %s" % (self.belt.name, path))
 
 
 class PhaseSteppingCalibrate:

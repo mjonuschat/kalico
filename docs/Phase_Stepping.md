@@ -52,6 +52,12 @@ SAVE_CONFIG
 
 This takes about 20 minutes.
 
+For each belt the console shows what happened to each harmonic (H1, H2 and H4)
+while the motor turns either way (rising and falling): it is on, fades out above
+a speed, or is left out, with the reason. The measurements of each belt are saved
+to `/tmp/phase_calibration_*.json`. Copy these files if you want to report a
+problem, as `/tmp` is emptied at a reboot.
+
 Calibrate again after changing a motor, a driver, its current, its chopper
 settings, or parts of the motion system.
 
